@@ -169,8 +169,47 @@ func TestLoadDefaultLiteralTildeHomeFails(t *testing.T) {
 	t.Setenv("HOME", "~")
 	t.Setenv("USERPROFILE", "~")
 	cfg, err := Load()
+	if runtime.GOOS == "darwin" {
+		want := filepath.Join("~/Library/Application Support", "kiro-cli-login-watchdog")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cfg.StateDir != want {
+			t.Errorf("StateDir = %q, want %q", cfg.StateDir, want)
+		}
+		return
+	}
 	if err == nil {
 		t.Fatalf("Load accepted default StateDir=%q", cfg.StateDir)
+	}
+	if !strings.Contains(err.Error(), `unexpanded tilde path "~"`) {
+		t.Fatalf("Load error = %q, want the unexpanded home", err)
+	}
+}
+
+func TestLoadRelativeHomeDefaultStateDir(t *testing.T) {
+	for _, key := range []string{"KCLW_STATE_DIR", "KCLW_PID_FILE", "KCLW_LOG_FILE", "XDG_STATE_HOME", "XDG_CONFIG_HOME", "AppData"} {
+		t.Setenv(key, "")
+	}
+	const home = "relative-home"
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	cfg, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := filepath.Join(home, ".local", "state", "kiro-cli-login-watchdog")
+	if runtime.GOOS == "darwin" {
+		want = filepath.Join(home+"/Library/Application Support", "kiro-cli-login-watchdog")
+	}
+	if cfg.StateDir != want {
+		t.Errorf("StateDir = %q, want %q", cfg.StateDir, want)
+	}
+	if got := cfg.PIDFile; got != filepath.Join(want, "watchdog.pid") {
+		t.Errorf("PIDFile = %q, want %q", got, filepath.Join(want, "watchdog.pid"))
+	}
+	if got := cfg.LogFile; got != filepath.Join(want, "watchdog.log") {
+		t.Errorf("LogFile = %q, want %q", got, filepath.Join(want, "watchdog.log"))
 	}
 }
 

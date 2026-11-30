@@ -167,9 +167,6 @@ func boolEnv(key string, fallback bool) (bool, error) {
 func defaultStateDir() (string, error) {
 	if runtime.GOOS == "windows" || runtime.GOOS == "darwin" {
 		if dir, err := os.UserConfigDir(); err == nil && dir != "" {
-			if err := unexpandedTilde(dir); err != nil {
-				return "", err
-			}
 			return filepath.Join(dir, "kiro-cli-login-watchdog"), nil
 		}
 	}
@@ -183,8 +180,8 @@ func defaultStateDir() (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if !filepath.IsAbs(home) {
-		return "", fmt.Errorf("home directory %q is not absolute", home)
+	if err := unexpandedTilde(home); err != nil {
+		return "", err
 	}
 	return filepath.Join(home, ".local", "state", "kiro-cli-login-watchdog"), nil
 }
