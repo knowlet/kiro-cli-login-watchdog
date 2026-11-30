@@ -123,9 +123,11 @@ func (c *Client) Login(ctx context.Context, onDeviceFlow func(DeviceFlow) error)
 	cmd.Stdout, cmd.Stderr = stdout, stderr
 	stopFallback := startDeviceFlowFallback(loginCtx, parser)
 	waitErr := cmd.Run()
-	// A failed child has no live device flow. Keep draining redacted output,
-	// but suppress newly delivered buffered or fallback prompts.
-	processFailed.Store(waitErr != nil)
+	// Suppress prompts only when the child itself failed. cmd.Run also
+	// returns ErrWaitDelay after a successful exit if a descendant still
+	// holds a pipe; that wait error is returned below and must not drop
+	// the drained prompt.
+	processFailed.Store(cmd.ProcessState != nil && !cmd.ProcessState.Success())
 	// Join the waiter before reading parser errors or returning to the caller.
 	stopFallback()
 	stdout.flush()
