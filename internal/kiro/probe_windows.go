@@ -101,6 +101,7 @@ func (t *windowsProbeTree) kill() {
 }
 
 func (t *windowsProbeTree) release() {
+	runProbeReleaseHook()
 	if t.job != 0 {
 		_ = syscall.CloseHandle(t.job)
 		t.job = 0

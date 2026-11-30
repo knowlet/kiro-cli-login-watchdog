@@ -3,10 +3,13 @@ package kiro
 import (
 	"context"
 	"errors"
+	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -105,6 +108,8 @@ func TestKASHelpProbeForcesCLocale(t *testing.T) {
 }
 
 func TestKASHelpProbeCancelReapsLingeringDescendant(t *testing.T) {
+	becomeChildSubreaper(t)
+	conn := listenForDescendant(t)
 	pidPath := filepath.Join(t.TempDir(), "linger.pid")
 	t.Setenv("KCLW_KAS_LINGER_PID", pidPath)
 	c := kasClient(t, "linger-help", nil)
@@ -117,27 +122,155 @@ func TestKASHelpProbeCancelReapsLingeringDescendant(t *testing.T) {
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("elapsed=%s err=%v", elapsed, err)
 	}
-	// The descendant holds the pipe for 20s. Cancel must close the read end
-	// and reap the direct child instead of waiting out that hold.
+	// The descendant holds the help pipe for 20s. Cancel must close the read
+	// end and reap the direct child instead of waiting out that hold.
 	if elapsed > time.Second {
 		t.Fatalf("probe returned after %s; cancel did not unblock the read", elapsed)
 	}
-	pid, readErr := os.ReadFile(pidPath)
-	if readErr != nil {
-		t.Fatalf("descendant was not started: %v", readErr)
+	requireDescendantEOF(t, <-conn)
+	requireUnreapedExit(t, pidPath)
+}
+
+func TestKASHelpProbeKillsDescendantAfterOutputsClose(t *testing.T) {
+	becomeChildSubreaper(t)
+	conn := listenForDescendant(t)
+	pidPath := filepath.Join(t.TempDir(), "closed.pid")
+	t.Setenv("KCLW_KAS_LINGER_PID", pidPath)
+	c := kasClient(t, "closed-fds-help", nil)
+	c.commandTimeout = 200 * time.Millisecond
+	t.Cleanup(func() { killLingerPID(pidPath) })
+
+	started := time.Now()
+	err := c.CheckCapabilities(context.Background())
+	elapsed := time.Since(started)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("elapsed=%s err=%v", elapsed, err)
 	}
-	n, convErr := strconv.Atoi(strings.TrimSpace(string(pid)))
-	if convErr != nil || n <= 0 {
-		t.Fatalf("descendant pid %q: %v", pid, convErr)
+	if elapsed > 2*time.Second {
+		t.Fatalf("probe returned after %s; Wait outlived the deadline", elapsed)
 	}
-	// The probe must kill the process tree, not leave the grandchild running.
-	deadline := time.Now().Add(2 * time.Second)
-	for !descendantExited(n) {
-		if time.Now().After(deadline) {
-			t.Fatalf("descendant pid %d still running after probe cancel", n)
+	requireDescendantEOF(t, <-conn)
+	requireUnreapedExit(t, pidPath)
+}
+
+func listenForDescendant(t *testing.T) <-chan net.Conn {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	if tcp, ok := ln.(*net.TCPListener); ok {
+		// Accept must fail the test if the descendant never connects.
+		_ = tcp.SetDeadline(time.Now().Add(5 * time.Second))
+	}
+	t.Setenv("KCLW_KAS_LINGER_ADDR", ln.Addr().String())
+	ch := make(chan net.Conn, 1)
+	go func() {
+		c, err := ln.Accept()
+		if err != nil {
+			ch <- nil
+			return
 		}
-		time.Sleep(20 * time.Millisecond)
+		ch <- c
+	}()
+	return ch
+}
+
+func requireDescendantEOF(t *testing.T, conn net.Conn) {
+	t.Helper()
+	if conn == nil {
+		t.Fatal("descendant did not open its exit socket")
 	}
+	t.Cleanup(func() { _ = conn.Close() })
+	// EOF means the process closed its socket. That happens when the process
+	// has exited, even if it is still a zombie because nothing has reaped it.
+	if err := conn.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	var buf [1]byte
+	_, err := conn.Read(buf[:])
+	if err == nil {
+		t.Fatal("descendant wrote data instead of exiting")
+	}
+	if errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatal("descendant still running after cancellation")
+	}
+	if ne, ok := err.(net.Error); ok && ne.Timeout() {
+		t.Fatal("descendant still running after cancellation")
+	}
+	if !errors.Is(err, io.EOF) {
+		t.Fatal(err)
+	}
+}
+
+func TestCancelKillFinishesBeforeRelease(t *testing.T) {
+	becomeChildSubreaper(t)
+	entered := make(chan struct{})
+	unblock := make(chan struct{})
+	waiting := make(chan struct{})
+	released := make(chan struct{}, 1)
+	var inCancel atomic.Bool
+	probeCancelHook = func() {
+		inCancel.Store(true)
+		close(entered)
+		<-unblock
+		inCancel.Store(false)
+	}
+	probeStoppedHook = func(stopped <-chan struct{}) {
+		close(waiting)
+		<-stopped
+	}
+	probeReleaseHook = func() {
+		if inCancel.Load() {
+			released <- struct{}{}
+		}
+	}
+	t.Cleanup(func() {
+		probeCancelHook = nil
+		probeStoppedHook = nil
+		probeReleaseHook = nil
+		select {
+		case <-unblock:
+		default:
+			close(unblock)
+		}
+	})
+
+	conn := listenForDescendant(t)
+	pidPath := filepath.Join(t.TempDir(), "order.pid")
+	t.Setenv("KCLW_KAS_LINGER_PID", pidPath)
+	c := kasClient(t, "closed-fds-help", nil)
+	c.commandTimeout = 200 * time.Millisecond
+	t.Cleanup(func() { killLingerPID(pidPath) })
+
+	done := make(chan error, 1)
+	go func() { done <- c.CheckCapabilities(context.Background()) }()
+	select {
+	case <-entered:
+	case err := <-done:
+		t.Fatalf("probe finished before cancellation ran: %v", err)
+	}
+	select {
+	case <-waiting:
+	case <-released:
+		close(unblock)
+		t.Fatal("process tree was released while cancellation was still running")
+	case err := <-done:
+		close(unblock)
+		t.Fatalf("probe returned while cancellation was still running: %v", err)
+	}
+	select {
+	case <-released:
+		close(unblock)
+		t.Fatal("process tree was released while cancellation was still running")
+	default:
+	}
+	close(unblock)
+	if err := <-done; !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("probe: %v", err)
+	}
+	requireDescendantEOF(t, <-conn)
 }
 
 func killLingerPID(path string) {
@@ -154,39 +287,6 @@ func killLingerPID(path string) {
 		return
 	}
 	_ = proc.Kill()
-}
-
-func TestKASHelpProbeKillsDescendantAfterOutputsClose(t *testing.T) {
-	pidPath := filepath.Join(t.TempDir(), "closed.pid")
-	t.Setenv("KCLW_KAS_LINGER_PID", pidPath)
-	c := kasClient(t, "closed-fds-help", nil)
-	c.commandTimeout = 200 * time.Millisecond
-	t.Cleanup(func() { killLingerPID(pidPath) })
-
-	started := time.Now()
-	err := c.CheckCapabilities(context.Background())
-	elapsed := time.Since(started)
-	if !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("elapsed=%s err=%v", elapsed, err)
-	}
-	if elapsed > 2*time.Second {
-		t.Fatalf("probe returned after %s; Wait outlived the deadline", elapsed)
-	}
-	pid, readErr := os.ReadFile(pidPath)
-	if readErr != nil {
-		t.Fatalf("descendant was not started: %v", readErr)
-	}
-	n, convErr := strconv.Atoi(strings.TrimSpace(string(pid)))
-	if convErr != nil || n <= 0 {
-		t.Fatalf("descendant pid %q: %v", pid, convErr)
-	}
-	deadline := time.Now().Add(2 * time.Second)
-	for !descendantExited(n) {
-		if time.Now().After(deadline) {
-			t.Fatalf("descendant pid %d still running after outputs were closed", n)
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
 }
 
 func TestKASUsageInvalidUTF8DoesNotPanic(t *testing.T) {

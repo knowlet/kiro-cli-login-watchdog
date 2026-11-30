@@ -28,4 +28,4 @@ func (t *unixProbeTree) kill() {
 	_ = syscall.Kill(-t.cmd.Process.Pid, syscall.SIGKILL)
 }
 
-func (t *unixProbeTree) release() {}
+func (t *unixProbeTree) release() { runProbeReleaseHook() }

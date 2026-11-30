@@ -108,14 +108,18 @@ func combinedOutputLimited(ctx context.Context, cmd *exec.Cmd, limit int) ([]byt
 	}
 	_ = writer.Close()
 
-	// Stay armed until Wait returns. Outputs can close before the deadline,
-	// so ReadAll returns and Wait is what blocks. CommandContext then kills
-	// only the direct child; the group or job kill still has to run.
+	// Stay armed until this goroutine has finished. Outputs can close before
+	// the deadline, so ReadAll returns and Wait is what blocks. Closing the
+	// signal is not enough: release() must not close the Windows job handle
+	// while kill() is still using it.
 	reaped := make(chan struct{})
+	stopped := make(chan struct{})
 	go func() {
+		defer close(stopped)
 		select {
 		case <-ctx.Done():
 			_ = reader.Close()
+			runProbeCancelHook()
 			tree.kill()
 		case <-reaped:
 		}
@@ -130,6 +134,7 @@ func combinedOutputLimited(ctx context.Context, cmd *exec.Cmd, limit int) ([]byt
 		tree.kill()
 	}
 	close(reaped)
+	waitForProbeStop(stopped)
 	_ = reader.Close()
 	if ctx.Err() != nil {
 		return nil, ctx.Err()

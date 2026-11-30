@@ -6,7 +6,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
+	"net"
 	"os"
 	"os/exec"
 	"reflect"
@@ -67,7 +69,17 @@ func runKASHelper(args []string) int {
 				_ = os.WriteFile(path, []byte(strconv.Itoa(cmd.Process.Pid)), 0o600)
 			}
 			return 0
+		case "exit-signal":
+			conn := dialExitSignal()
+			if conn != nil {
+				_ = conn.Close()
+			}
+			return 0
 		case "linger-hold":
+			conn := dialExitSignal()
+			if conn != nil {
+				defer func() { _ = conn.Close() }()
+			}
 			time.Sleep(20 * time.Second)
 			return 0
 		case "closed-fds-help":
@@ -99,6 +111,10 @@ func runKASHelper(args []string) int {
 			time.Sleep(30 * time.Second)
 			return 0
 		case "closed-fds-hold":
+			conn := dialExitSignal()
+			if conn != nil {
+				defer func() { _ = conn.Close() }()
+			}
 			_ = os.Stdout.Close()
 			_ = os.Stderr.Close()
 			time.Sleep(30 * time.Second)
@@ -148,6 +164,22 @@ func runKASHelper(args []string) int {
 		return 0
 	}
 	return 93
+}
+
+// dialExitSignal keeps a TCP connection open until this process exits.
+// The test observes EOF on its accepted socket, which happens when the
+// process dies even if the PID remains a zombie.
+func dialExitSignal() io.Closer {
+	addr := os.Getenv("KCLW_KAS_LINGER_ADDR")
+	if addr == "" {
+		return nil
+	}
+	conn, err := net.Dial("tcp", addr)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(2)
+	}
+	return conn
 }
 
 func kasClient(t *testing.T, mode string, logger *log.Logger) *Client {
