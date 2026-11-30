@@ -3,7 +3,6 @@ package kiro
 import (
 	"context"
 	"errors"
-	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -183,8 +182,9 @@ func requireDescendantEOF(t *testing.T, conn net.Conn) {
 		t.Fatal("descendant did not open its exit socket")
 	}
 	t.Cleanup(func() { _ = conn.Close() })
-	// EOF means the process closed its socket. That happens when the process
-	// has exited, even if it is still a zombie because nothing has reaped it.
+	// The descendant holds this socket until it exits. A read then returns EOF,
+	// or a reset when the process is killed outright. A timeout means it is
+	// still running. The result does not depend on the PID being reaped.
 	if err := conn.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
 		t.Fatal(err)
 	}
@@ -199,7 +199,7 @@ func requireDescendantEOF(t *testing.T, conn net.Conn) {
 	if ne, ok := err.(net.Error); ok && ne.Timeout() {
 		t.Fatal("descendant still running after cancellation")
 	}
-	if !errors.Is(err, io.EOF) {
+	if !descendantSocketClosed(err) {
 		t.Fatal(err)
 	}
 }
