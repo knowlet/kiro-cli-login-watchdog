@@ -7,9 +7,11 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -25,6 +27,13 @@ func TestMain(m *testing.M) {
 		}
 		switch action {
 		case "--help":
+			if path := os.Getenv("KCLW_HELP_COUNT"); path != "" {
+				file, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+				if err == nil {
+					_, _ = file.Write([]byte("1\n"))
+					_ = file.Close()
+				}
+			}
 			if !kas || len(os.Args) != 3 {
 				os.Exit(2)
 			}
@@ -379,6 +388,90 @@ func TestStartReturnsPromptlyWhenChildExits(t *testing.T) {
 	if readErr != nil || !strings.Contains(string(logs), "exit status 2") {
 		t.Fatalf("child probe failure not recorded: %v\n%s", readErr, logs)
 	}
+}
+
+func TestSignalAfterProbeDoesNotStart(t *testing.T) {
+	for _, command := range []string{"start", "run"} {
+		t.Run(command, func(t *testing.T) {
+			exe, dir := helperEnvironment(t, "healthy")
+			t.Setenv("KCLW_BACKEND", "kas")
+			t.Setenv("KCLW_KIROCREW_BIN", exe)
+			t.Setenv("KCLW_KIRO_BIN", "must-not-resolve-kiro-cli")
+			pause := filepath.Join(dir, "pause-addr")
+			t.Setenv("KCLW_BLOCK_BEFORE_START", pause)
+			countPath := filepath.Join(dir, "help-count")
+			t.Setenv("KCLW_HELP_COUNT", countPath)
+			pidPath := filepath.Join(dir, "watchdog.pid")
+			cmd := exec.Command(exe, command)
+			var output strings.Builder
+			cmd.Stdout = &output
+			cmd.Stderr = &output
+			if err := cmd.Start(); err != nil {
+				t.Fatal(err)
+			}
+			finished := false
+			t.Cleanup(func() {
+				if record, err := daemon.ReadRecord(pidPath); err == nil {
+					if proc, err := os.FindProcess(record.PID); err == nil {
+						_ = proc.Kill()
+					}
+				}
+				if finished || cmd.Process == nil {
+					return
+				}
+				_ = cmd.Process.Kill()
+				_, _ = cmd.Process.Wait()
+			})
+			waitForPause(t, pause, pidPath)
+			conn, err := net.DialTimeout("tcp", string(waitForFile(t, pause)), time.Second)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = conn.Close() }()
+			waitForFile(t, pause+".ready")
+			if runtime.GOOS == "windows" {
+				err = cmd.Process.Signal(os.Interrupt)
+			} else {
+				err = cmd.Process.Signal(syscall.SIGTERM)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			done := make(chan error, 1)
+			go func() { done <- cmd.Wait() }()
+			select {
+			case err = <-done:
+				finished = true
+				if err == nil {
+					t.Fatalf("startup succeeded after signal: %s", output.String())
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("startup continued after the signal")
+			}
+			if _, err := os.Stat(pidPath); !os.IsNotExist(err) {
+				t.Fatalf("daemon state exists after signal: %v", err)
+			}
+			probes, readErr := os.ReadFile(countPath)
+			if readErr != nil || strings.Count(string(probes), "1\n") != 1 {
+				t.Fatalf("help probes=%q err=%v", probes, readErr)
+			}
+		})
+	}
+}
+
+func waitForPause(t *testing.T, pause, pidPath string) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(pidPath); err == nil {
+			t.Fatal("daemon state was published before the post-probe barrier")
+		}
+		if data, err := os.ReadFile(pause); err == nil && len(data) > 0 {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatal("startup did not reach the post-probe barrier")
 }
 
 func TestKASStopReapsLoginLauncherChild(t *testing.T) {

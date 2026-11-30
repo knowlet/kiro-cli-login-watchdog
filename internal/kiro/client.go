@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -46,16 +47,19 @@ func New(cfg config.Config, logger *log.Logger) *Client {
 // notification input. Do not split it on spaces: a path can contain spaces.
 //
 // The Windows desktop bundle's kirocrew.cmd is a cmd.exe shim. cmd.exe splits
-// an unquoted ampersand before Python starts, so a bundled shim is replaced
-// by the adjacent python.exe and the shim's own -s -P -m kiro_crew invocation.
+// an unquoted ampersand before Python starts, so that exact shim, and only
+// that shim, is replaced by the adjacent python.exe using -s -P -m kiro_crew.
+// Any other launcher is executed as configured so it can apply KIROCREW_HOME.
 func (c *Client) command(ctx context.Context, args ...string) *exec.Cmd {
 	if c.backend == config.BackendKAS {
 		args = append([]string{"kas"}, args...)
 	}
 	bin := c.bin
-	if python, ok := bundledKiroCrewPython(c.bin); ok {
-		bin = python
-		args = append([]string{"-s", "-P", "-m", "kiro_crew"}, args...)
+	if c.backend == config.BackendKAS && runtime.GOOS == "windows" {
+		if python, ok := bundledKiroCrewPython(c.bin); ok {
+			bin = python
+			args = append([]string{"-s", "-P", "-m", "kiro_crew"}, args...)
+		}
 	}
 	cmd := exec.CommandContext(ctx, bin, args...)
 	// Bound waiting on descriptors inherited by a misbehaving descendant.
@@ -67,10 +71,19 @@ func (c *Client) command(ctx context.Context, args ...string) *exec.Cmd {
 	return cmd
 }
 
-// bundledKiroCrewPython reports the interpreter named by the desktop bundle's
-// bin\kirocrew.cmd or Scripts\kirocrew.cmd: "%~dp0..\python.exe".
+// bundleKiroCrewShim is the desktop bundle launcher written by
+// packaging/build-desktop.sh. It must match as a whole: a custom kirocrew.cmd
+// that sets KIROCREW_HOME is a different launcher and has to run itself.
+const bundleKiroCrewShim = "@echo off\r\nsetlocal\r\nset \"PYTHONPATH=\"\r\nset \"PYTHONHOME=\"\r\n\"%~dp0..\\python.exe\" -s -P -m kiro_crew %*\r\n"
+
+// bundledKiroCrewPython reports the interpreter for the supported Windows
+// bundle shim: "%~dp0..\python.exe" beside bin\kirocrew.cmd or Scripts\kirocrew.cmd.
 func bundledKiroCrewPython(bin string) (string, bool) {
 	if !strings.EqualFold(filepath.Base(bin), "kirocrew.cmd") {
+		return "", false
+	}
+	body, err := os.ReadFile(bin)
+	if err != nil || len(body) > 4096 || normalizeShim(body) != normalizeShim([]byte(bundleKiroCrewShim)) {
 		return "", false
 	}
 	python := filepath.Clean(filepath.Join(filepath.Dir(bin), "..", "python.exe"))
@@ -79,6 +92,37 @@ func bundledKiroCrewPython(bin string) (string, bool) {
 		return "", false
 	}
 	return python, true
+}
+
+func normalizeShim(body []byte) string {
+	text := strings.ReplaceAll(string(body), "\r\n", "\n")
+	text = strings.ReplaceAll(text, "\r", "\n")
+	return strings.TrimSpace(text)
+}
+
+// windowsBatchLauncherError rejects a .cmd or .bat the watchdog would pass to
+// cmd.exe. Help does not contain '&', so the probe can succeed while login
+// splits an Identity Center start URL. The supported bundle shim is allowed
+// only for KAS, where it is replaced with python.exe before execution.
+func windowsBatchLauncherError(goos, backend, bin string) error {
+	if goos != "windows" {
+		return nil
+	}
+	switch strings.ToLower(filepath.Ext(bin)) {
+	case ".cmd", ".bat":
+	default:
+		return nil
+	}
+	if backend == config.BackendKAS {
+		if _, ok := bundledKiroCrewPython(bin); ok {
+			return nil
+		}
+	}
+	key := "KCLW_KIRO_BIN"
+	if backend == config.BackendKAS {
+		key = "KCLW_KIROCREW_BIN"
+	}
+	return fmt.Errorf("%s %q is a Windows batch launcher; cmd.exe can split an Identity Center start URL at '&', and skipping the launcher would drop settings such as KIROCREW_HOME. Use a native executable, or the desktop bundle's kirocrew.cmd next to python.exe", key, bin)
 }
 
 func withoutPythonLauncherEnv(env []string) []string {
@@ -126,7 +170,10 @@ func (c *Client) run(ctx context.Context, cmd *exec.Cmd) error {
 		}
 	}()
 	waitErr := cmd.Wait()
-	if ctx.Err() != nil {
+	// ErrWaitDelay means the direct process is gone but a descendant still
+	// holds a pipe. The login context is still active, so ctx.Err() would
+	// skip the kill and leave that worker able to write the vault.
+	if ctx.Err() != nil || errors.Is(waitErr, exec.ErrWaitDelay) {
 		tree.kill()
 	}
 	close(reaped)

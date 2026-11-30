@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -72,21 +73,30 @@ func run(args []string) error {
 			} else {
 				cfg.KiroBin = resolved
 			}
-			// Fail before starting a daemon or touching either credential store.
-			probeCtx, cancel := signalContext()
-			probeErr := kiro.New(cfg, nil).CheckCapabilities(probeCtx)
-			cancel()
-			if probeErr != nil {
-				return probeErr
+			// One signal context covers the help probe and the decision to publish
+			// state or spawn the detached child. Cancelling it after the probe
+			// drops a SIGTERM that arrives while help output is parsed.
+			sigCtx, stopSignals := signalContext()
+			defer stopSignals()
+			if err := kiro.New(cfg, nil).CheckCapabilities(sigCtx); err != nil {
+				return err
+			}
+			if err := blockBeforeStart(sigCtx); err != nil {
+				return err
+			}
+			if err := sigCtx.Err(); err != nil {
+				return err
+			}
+			switch command {
+			case "run":
+				return runForeground(sigCtx, cfg, false)
+			case "once":
+				return runForeground(sigCtx, cfg, true)
+			case "start":
+				return startDaemon(sigCtx, cfg)
 			}
 		}
 		switch command {
-		case "run":
-			return runForeground(cfg, false)
-		case "once":
-			return runForeground(cfg, true)
-		case "start":
-			return startDaemon(cfg)
 		case "stop":
 			return stopDaemon(cfg)
 		case "status":
@@ -104,8 +114,11 @@ func run(args []string) error {
 	return nil
 }
 
-func runForeground(cfg config.Config, once bool) error {
-	ctx, cancel := signalContext()
+func runForeground(ctx context.Context, cfg config.Config, once bool) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	instance, err := daemon.Start(cfg.PIDFile, cancel)
 	if err != nil {
@@ -122,7 +135,10 @@ func runForeground(cfg config.Config, once bool) error {
 	return w.Run(ctx)
 }
 
-func startDaemon(cfg config.Config) error {
+func startDaemon(ctx context.Context, cfg config.Config) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	// Serialize launch/stop transitions. The child independently acquires and
 	// holds the instance lock for its entire lifetime, including foreground mode.
 	transition, err := daemon.Acquire(cfg.PIDFile + ".control.lock")
@@ -151,6 +167,9 @@ func startDaemon(cfg config.Config) error {
 	}
 	// Only re-exec this binary; no shell and no user-supplied executable/argv.
 	// The env file was already loaded. Inherit it rather than loading it twice.
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	cmd := exec.Command(exe, "run")
 	cmd.Env = os.Environ()
 	cmd.Stdout, cmd.Stderr = logFile, logFile
@@ -270,6 +289,55 @@ func statusDaemon(cfg config.Config) error {
 	}
 	fmt.Printf("running (pid %d)\nlog: %s\n", record.PID, cfg.LogFile)
 	return nil
+}
+
+// blockBeforeStart holds the process after preflight when
+// KCLW_BLOCK_BEFORE_START names a file. The test learns the listen address
+// from that file, connects, and then signals. A cancelled context returns
+// before any daemon state is published.
+func blockBeforeStart(ctx context.Context) error {
+	marker := os.Getenv("KCLW_BLOCK_BEFORE_START")
+	if marker == "" {
+		return nil
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return err
+	}
+	defer func() { _ = ln.Close() }()
+	if err := os.WriteFile(marker, []byte(ln.Addr().String()), 0o600); err != nil {
+		return err
+	}
+	accepted := make(chan net.Conn, 1)
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		accepted <- conn
+	}()
+	var conn net.Conn
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case conn = <-accepted:
+	}
+	defer func() { _ = conn.Close() }()
+	if err := os.WriteFile(marker+".ready", []byte("1"), 0o600); err != nil {
+		return err
+	}
+	readDone := make(chan struct{})
+	go func() {
+		var one [1]byte
+		_, _ = conn.Read(one[:])
+		close(readDone)
+	}()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-readDone:
+		return ctx.Err()
+	}
 }
 
 func signalContext() (context.Context, context.CancelFunc) {

@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -166,6 +167,17 @@ func runKASHelper(args []string) int {
 		if mode == "launcher-hold" {
 			return runLoginLauncher()
 		}
+		if mode == "stdout-orphan" {
+			return runStdoutOrphan()
+		}
+		if mode == "stdout-hold" {
+			conn := dialExitSignal()
+			if conn != nil {
+				defer func() { _ = conn.Close() }()
+			}
+			time.Sleep(30 * time.Second)
+			return 0
+		}
 		if mode == "login-hold" {
 			conn := dialExitSignal()
 			if conn != nil {
@@ -192,6 +204,23 @@ func stripBundledPythonArgs(args []string) []string {
 		return args[4:]
 	}
 	return args
+}
+
+// runStdoutOrphan exits after starting the worker, leaving that worker
+// holding the inherited stdout pipe.
+func runStdoutOrphan() int {
+	exe, err := os.Executable()
+	if err != nil {
+		return 2
+	}
+	cmd := exec.Command(exe, "kas", "login")
+	cmd.Env = append(os.Environ(), "KCLW_KAS_CASE=stdout-hold")
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	if err = cmd.Start(); err != nil {
+		return 2
+	}
+	return 0
 }
 
 // runLoginLauncher is the desktop shim: it starts the worker that owns the
@@ -375,22 +404,107 @@ func TestBundledLauncherPreservesStartURL(t *testing.T) {
 	if err := os.MkdirAll(filepath.Dir(shim), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	// The real desktop shim. cmd.exe splits %* on an unquoted ampersand, so
-	// executing this file cannot deliver the start URL as one argument.
-	body := "@echo off\r\nsetlocal\r\nset \"PYTHONPATH=\"\r\nset \"PYTHONHOME=\"\r\n\"%~dp0..\\python.exe\" -s -P -m kiro_crew %*\r\n"
-	if err := os.WriteFile(shim, []byte(body), 0o755); err != nil {
+	if err := os.WriteFile(shim, []byte(bundleKiroCrewShim), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("PYTHONPATH", "injected")
-	t.Setenv("PYTHONHOME", "injected")
-	t.Setenv("KCLW_KAS_SCRUB", "1")
 	c := kasClient(t, "healthy", nil)
 	c.bin = shim
 	c.authMethod = config.AuthIdentityCenter
 	c.identityURL = url
 	c.region = "ap-northeast-1"
+	if runtime.GOOS != "windows" {
+		got := c.command(context.Background(), c.LoginArgs()...)
+		if got.Path != shim {
+			t.Fatalf("non-Windows launcher rewritten to %s", got.Path)
+		}
+		return
+	}
+	t.Setenv("PYTHONPATH", "injected")
+	t.Setenv("PYTHONHOME", "injected")
+	t.Setenv("KCLW_KAS_SCRUB", "1")
 	expectKASArgs(t, "-s", "-P", "-m", "kiro_crew", "kas", "login", "--provider", "idc", "--start-url", url, "--region", "ap-northeast-1")
 	if err := c.Login(context.Background(), nil); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestCustomCmdLauncherIsNotBypassed(t *testing.T) {
+	root := t.TempDir()
+	python := filepath.Join(root, "python.exe")
+	if err := os.WriteFile(python, []byte("not a substitute"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	custom := "@echo off\r\nsetlocal\r\nset \"KIROCREW_HOME=D:\\other-vault\"\r\n\"%~dp0..\\python.exe\" -s -P -m kiro_crew %*\r\n"
+	shim := filepath.Join(root, "bin", "kirocrew.cmd")
+	if err := os.MkdirAll(filepath.Dir(shim), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(shim, []byte(custom), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, backend := range []string{config.BackendKAS, config.BackendKiroCLI} {
+		c := kasClient(t, "healthy", nil)
+		c.backend = backend
+		c.bin = shim
+		got := c.command(context.Background(), "whoami")
+		if got.Path != shim {
+			t.Fatalf("%s bypassed custom launcher: %s", backend, got.Path)
+		}
+	}
+	if runtime.GOOS == "windows" {
+		c := kasClient(t, "healthy", nil)
+		c.bin = shim
+		err := c.CheckCapabilities(context.Background())
+		if err == nil || !strings.Contains(err.Error(), "KCLW_KIROCREW_BIN") || !strings.Contains(err.Error(), "&") {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestWindowsBatchLauncherPolicy(t *testing.T) {
+	root := t.TempDir()
+	python := filepath.Join(root, "python.exe")
+	if err := os.WriteFile(python, []byte("x"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	exact := filepath.Join(root, "bin", "kirocrew.cmd")
+	if err := os.MkdirAll(filepath.Dir(exact), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(exact, []byte(bundleKiroCrewShim), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	custom := filepath.Join(root, "custom.cmd")
+	if err := os.WriteFile(custom, []byte("@echo off\r\nset \"KIROCREW_HOME=D:\\other-vault\"\r\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := windowsBatchLauncherError("windows", config.BackendKAS, custom); err == nil || !strings.Contains(err.Error(), "KCLW_KIROCREW_BIN") {
+		t.Fatal(err)
+	}
+	if err := windowsBatchLauncherError("windows", config.BackendKiroCLI, custom); err == nil || !strings.Contains(err.Error(), "KCLW_KIRO_BIN") {
+		t.Fatal(err)
+	}
+	if err := windowsBatchLauncherError("windows", config.BackendKiroCLI, exact); err == nil {
+		t.Fatal("kiro-cli bundle shim would still be parsed by cmd.exe")
+	}
+	if err := windowsBatchLauncherError("linux", config.BackendKAS, custom); err != nil {
+		t.Fatal(err)
+	}
+	if err := windowsBatchLauncherError("windows", config.BackendKAS, exact); err != nil {
+		t.Fatal(err)
+	}
+	if err := windowsBatchLauncherError("windows", config.BackendKAS, python); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestCancelAfterHelpParseIsHonored(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	afterHelpParse = func(context.Context) { cancel() }
+	t.Cleanup(func() { afterHelpParse = nil })
+	c := kasClient(t, "healthy", nil)
+	err := c.CheckCapabilities(ctx)
+	if !errors.Is(err, context.Canceled) {
 		t.Fatal(err)
 	}
 }
@@ -417,6 +531,16 @@ func copyExecutable(t *testing.T, dst string) {
 	if err = out.Close(); err != nil {
 		t.Fatal(err)
 	}
+}
+
+func TestLoginPipeDelayKillsStdoutWorker(t *testing.T) {
+	conn := listenForDescendant(t)
+	c := kasClient(t, "stdout-orphan", nil)
+	err := c.Login(context.Background(), nil)
+	if !errors.Is(err, exec.ErrWaitDelay) {
+		t.Fatalf("err=%v", err)
+	}
+	requireDescendantEOF(t, <-conn)
 }
 
 func TestKASLoginTimeoutKillsLauncherChild(t *testing.T) {

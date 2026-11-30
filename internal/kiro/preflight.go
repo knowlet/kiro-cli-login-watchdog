@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"regexp"
+	"runtime"
 	"strings"
 
 	"github.com/knowlet/kiro-cli-login-watchdog/internal/config"
@@ -20,13 +21,20 @@ const kasHelpProbeLimit = 256 * 1024
 
 var errKASHelpTooLarge = errors.New("kas help probe output exceeded the size limit")
 
+// afterHelpParse runs after a successful help parse and before the final
+// cancellation check. Tests use it to cancel while the result is in hand.
+var afterHelpParse func(context.Context)
+
 // CheckCapabilities probes only help, never the vault. The KAS auth verbs were
 // introduced after KiroCrew v0.10.0, in upstream commit d199f301 (2026-10-26).
 // Check capabilities rather than a version string: development builds may share
 // a version number with a release that does not have these commands.
 func (c *Client) CheckCapabilities(ctx context.Context) error {
+	if err := windowsBatchLauncherError(runtime.GOOS, c.backend, c.bin); err != nil {
+		return err
+	}
 	if c.backend != config.BackendKAS {
-		return nil
+		return ctx.Err()
 	}
 	commandCtx, cancel := context.WithTimeout(ctx, c.commandTimeout)
 	defer cancel()
@@ -43,6 +51,12 @@ func (c *Client) CheckCapabilities(ctx context.Context) error {
 	}
 	if !kasAuthCommandsAvailable(string(out)) {
 		return fmt.Errorf("KCLW_BACKEND=kas requires kirocrew kas login/whoami/logout; the configured executable does not advertise them (KiroCrew v0.10.0 lacks these commands). Use a build including upstream d199f301, or sign in through the KiroCrew dashboard; no authentication command was run")
+	}
+	if afterHelpParse != nil {
+		afterHelpParse(ctx)
+	}
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("probe kirocrew kas --help interrupted: %w", err)
 	}
 	return nil
 }
