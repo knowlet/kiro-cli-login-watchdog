@@ -58,22 +58,44 @@ func run(args []string) error {
 			if err := cfg.ValidateRuntime(); err != nil {
 				return err
 			}
-			resolved, err := exec.LookPath(cfg.KiroBin)
+			bin, envKey := cfg.Executable()
+			resolved, err := exec.LookPath(bin)
 			if err != nil {
-				return fmt.Errorf("resolve KCLW_KIRO_BIN: %w", err)
+				return fmt.Errorf("resolve %s: %w", envKey, err)
 			}
-			cfg.KiroBin, err = filepath.Abs(resolved)
+			resolved, err = filepath.Abs(resolved)
 			if err != nil {
 				return fmt.Errorf("resolve executable path: %w", err)
 			}
+			if cfg.Backend == config.BackendKAS {
+				cfg.KiroCrewBin = resolved
+			} else {
+				cfg.KiroBin = resolved
+			}
+			// One signal context covers the help probe and the decision to publish
+			// state or spawn the detached child. Cancelling it after the probe
+			// drops a SIGTERM that arrives while help output is parsed.
+			sigCtx, stopSignals := signalContext()
+			defer stopSignals()
+			if err := kiro.New(cfg, nil).CheckCapabilities(sigCtx); err != nil {
+				return err
+			}
+			if err := blockBeforeStart(sigCtx); err != nil {
+				return err
+			}
+			if err := sigCtx.Err(); err != nil {
+				return err
+			}
+			switch command {
+			case "run":
+				return runForeground(sigCtx, cfg, false)
+			case "once":
+				return runForeground(sigCtx, cfg, true)
+			case "start":
+				return startDaemon(sigCtx, cfg)
+			}
 		}
 		switch command {
-		case "run":
-			return runForeground(cfg, false)
-		case "once":
-			return runForeground(cfg, true)
-		case "start":
-			return startDaemon(cfg)
 		case "stop":
 			return stopDaemon(cfg)
 		case "status":
@@ -91,8 +113,11 @@ func run(args []string) error {
 	return nil
 }
 
-func runForeground(cfg config.Config, once bool) error {
-	ctx, cancel := signalContext()
+func runForeground(ctx context.Context, cfg config.Config, once bool) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	instance, err := daemon.Start(cfg.PIDFile, cancel)
 	if err != nil {
@@ -109,7 +134,10 @@ func runForeground(cfg config.Config, once bool) error {
 	return w.Run(ctx)
 }
 
-func startDaemon(cfg config.Config) error {
+func startDaemon(ctx context.Context, cfg config.Config) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	// Serialize launch/stop transitions. The child independently acquires and
 	// holds the instance lock for its entire lifetime, including foreground mode.
 	transition, err := daemon.Acquire(cfg.PIDFile + ".control.lock")
@@ -138,6 +166,9 @@ func startDaemon(cfg config.Config) error {
 	}
 	// Only re-exec this binary; no shell and no user-supplied executable/argv.
 	// The env file was already loaded. Inherit it rather than loading it twice.
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	cmd := exec.Command(exe, "run")
 	cmd.Env = os.Environ()
 	cmd.Stdout, cmd.Stderr = logFile, logFile
@@ -146,22 +177,96 @@ func startDaemon(cfg config.Config) error {
 		return fmt.Errorf("start daemon: %w", err)
 	}
 	pid := cmd.Process.Pid
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		record, readErr := daemon.ReadRecord(cfg.PIDFile)
-		if readErr == nil && record.PID == pid && daemon.Control(context.Background(), record, false) == nil {
-			if err := cmd.Process.Release(); err != nil {
-				return fmt.Errorf("release daemon process: %w", err)
-			}
-			fmt.Printf("started kiro-cli-login-watchdog (pid %d)\nlog: %s\n", pid, cfg.LogFile)
-			return nil
+	// Wait owns this handle. Release would race with it. The child is in its
+	// own session, so when start returns successfully this process can exit
+	// and abandon the wait without signaling the daemon.
+	exitCh := make(chan error, 1)
+	go func() { exitCh <- cmd.Wait() }()
+
+	watchCtx, cancelWatch := context.WithCancel(context.Background())
+	defer cancelWatch()
+	readyCh := make(chan struct{}, 1)
+	go watchDaemonReady(watchCtx, cfg.PIDFile, pid, readyCh)
+
+	timer := time.NewTimer(daemonReadinessBudget(cfg))
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return abortPendingStart(cmd, exitCh, ctx.Err())
+	case err := <-exitCh:
+		return daemonExitedBeforeReady(err, cfg.LogFile)
+	case <-readyCh:
+		if err := ctx.Err(); err != nil {
+			return abortPendingStart(cmd, exitCh, err)
 		}
-		time.Sleep(50 * time.Millisecond)
+		fmt.Printf("started kiro-cli-login-watchdog (pid %d)\nlog: %s\n", pid, cfg.LogFile)
+		return nil
+	case <-timer.C:
+		select {
+		case err := <-exitCh:
+			return daemonExitedBeforeReady(err, cfg.LogFile)
+		default:
+			// Retained child handle from Start, never a PID loaded from a file.
+			_ = cmd.Process.Kill()
+			err := <-exitCh
+			if err != nil {
+				return fmt.Errorf("daemon did not become ready: %w; inspect %s", err, cfg.LogFile)
+			}
+			return fmt.Errorf("daemon did not become ready; inspect %s", cfg.LogFile)
+		}
 	}
-	// This is our retained child handle, never a PID loaded from a file.
-	_ = cmd.Process.Kill()
-	_ = cmd.Wait()
-	return fmt.Errorf("daemon did not become ready; inspect %s", cfg.LogFile)
+}
+
+// daemonReadinessBudget is how long start waits for the detached child to
+// publish a live control record. KAS repeats its bounded compatibility probe
+// before that record exists, so the budget includes the probe's full timeout.
+func daemonReadinessBudget(cfg config.Config) time.Duration {
+	budget := 5 * time.Second
+	if cfg.Backend == config.BackendKAS {
+		budget += cfg.CommandTimeout
+	}
+	return budget
+}
+
+// abortPendingStart stops the detached child and waits until it has exited,
+// so its capability probe is reaped before the lifecycle lock is released.
+func abortPendingStart(cmd *exec.Cmd, exitCh <-chan error, cause error) error {
+	if cmd.Process != nil {
+		if runtime.GOOS == "windows" || cmd.Process.Signal(syscall.SIGTERM) != nil {
+			_ = cmd.Process.Kill()
+		}
+	}
+	if childErr := <-exitCh; childErr != nil {
+		return fmt.Errorf("startup interrupted: %v: %w", childErr, cause)
+	}
+	return fmt.Errorf("startup interrupted: %w", cause)
+}
+
+func daemonExitedBeforeReady(err error, logFile string) error {
+	if err == nil {
+		return fmt.Errorf("daemon exited before becoming ready; inspect %s", logFile)
+	}
+	return fmt.Errorf("daemon exited before becoming ready: %w; inspect %s", err, logFile)
+}
+
+func watchDaemonReady(ctx context.Context, pidFile string, pid int, ready chan<- struct{}) {
+	ticker := time.NewTicker(50 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		record, readErr := daemon.ReadRecord(pidFile)
+		if readErr == nil && record.PID == pid && daemon.Control(ctx, record, false) == nil {
+			select {
+			case ready <- struct{}{}:
+			case <-ctx.Done():
+			}
+			return
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
 }
 
 func stopDaemon(cfg config.Config) error {
@@ -204,6 +309,14 @@ func statusDaemon(cfg config.Config) error {
 	return nil
 }
 
+// defaultBlockBeforeStart is what the shipped binary calls. Tests replace
+// blockBeforeStart from TestMain; this function never reads the environment.
+func defaultBlockBeforeStart(context.Context) error { return nil }
+
+// blockBeforeStart is a no-op in the shipped binary. Tests replace it from
+// TestMain so a production environment cannot pause startup or rewrite a file.
+var blockBeforeStart = defaultBlockBeforeStart
+
 func signalContext() (context.Context, context.CancelFunc) {
 	if runtime.GOOS == "windows" {
 		return signal.NotifyContext(context.Background(), os.Interrupt)
@@ -217,7 +330,7 @@ func usageError() error {
 }
 
 func printUsage() {
-	fmt.Print(`kiro-cli-login-watchdog - keep Kiro CLI authentication alive
+	fmt.Print(`kiro-cli-login-watchdog - keep Kiro CLI or KiroCrew KAS authentication alive
 
 Usage:
   kiro-cli-login-watchdog start [--env-file .env]   Start detached daemon
