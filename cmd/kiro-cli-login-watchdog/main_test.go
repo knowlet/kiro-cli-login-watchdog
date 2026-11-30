@@ -7,11 +7,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"testing"
 	"time"
 
@@ -403,6 +401,7 @@ func TestSignalAfterProbeDoesNotStart(t *testing.T) {
 			t.Setenv("KCLW_HELP_COUNT", countPath)
 			pidPath := filepath.Join(dir, "watchdog.pid")
 			cmd := exec.Command(exe, command)
+			armSignalTarget(cmd)
 			var output strings.Builder
 			cmd.Stdout = &output
 			cmd.Stderr = &output
@@ -429,12 +428,7 @@ func TestSignalAfterProbeDoesNotStart(t *testing.T) {
 			}
 			defer func() { _ = conn.Close() }()
 			waitForFile(t, pause+".ready")
-			if runtime.GOOS == "windows" {
-				err = cmd.Process.Signal(os.Interrupt)
-			} else {
-				err = cmd.Process.Signal(syscall.SIGTERM)
-			}
-			if err != nil {
+			if err = signalStartup(cmd); err != nil {
 				t.Fatal(err)
 			}
 			done := make(chan error, 1)
