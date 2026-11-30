@@ -15,6 +15,10 @@ func armSignalTarget(cmd *exec.Cmd) {
 	cmd.SysProcAttr.CreationFlags |= syscall.CREATE_NEW_PROCESS_GROUP
 }
 
+func interruptStartup(cmd *exec.Cmd) error {
+	return signalStartup(cmd)
+}
+
 func signalStartup(cmd *exec.Cmd) error {
 	kernel32 := syscall.NewLazyDLL("kernel32.dll")
 	proc := kernel32.NewProc("GenerateConsoleCtrlEvent")

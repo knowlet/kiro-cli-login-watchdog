@@ -50,25 +50,42 @@ func New(cfg config.Config, logger *log.Logger) *Client {
 // an unquoted ampersand before Python starts, so that exact shim, and only
 // that shim, is replaced by the adjacent python.exe using -s -P -m kiro_crew.
 // Any other launcher is executed as configured so it can apply KIROCREW_HOME.
-func (c *Client) command(ctx context.Context, args ...string) *exec.Cmd {
+func (c *Client) command(ctx context.Context, args ...string) (*exec.Cmd, error) {
 	if c.backend == config.BackendKAS {
 		args = append([]string{"kas"}, args...)
 	}
-	bin := c.bin
-	if c.backend == config.BackendKAS && runtime.GOOS == "windows" {
-		if python, ok := bundledKiroCrewPython(c.bin); ok {
-			bin = python
-			args = append([]string{"-s", "-P", "-m", "kiro_crew"}, args...)
-		}
+	bin, args, scrub, err := resolveExecutable(runtime.GOOS, c.backend, c.bin, args)
+	if err != nil {
+		return nil, err
 	}
 	cmd := exec.CommandContext(ctx, bin, args...)
 	// Bound waiting on descriptors inherited by a misbehaving descendant.
 	cmd.WaitDelay = 2 * time.Second
-	if bin != c.bin {
+	if scrub {
 		// The shim clears PYTHONPATH and PYTHONHOME before starting Python.
 		cmd.Env = withoutPythonLauncherEnv(os.Environ())
 	}
-	return cmd
+	return cmd, nil
+}
+
+// resolveExecutable chooses the process to run. On Windows an unrecognized
+// batch file is rejected every time, including after a running daemon's
+// validated shim is replaced, instead of being handed to cmd.exe.
+func resolveExecutable(goos, backend, bin string, args []string) (string, []string, bool, error) {
+	if goos != "windows" {
+		return bin, args, false, nil
+	}
+	switch strings.ToLower(filepath.Ext(bin)) {
+	case ".cmd", ".bat":
+	default:
+		return bin, args, false, nil
+	}
+	if backend == config.BackendKAS {
+		if python, ok := bundledKiroCrewPython(bin); ok {
+			return python, append([]string{"-s", "-P", "-m", "kiro_crew"}, args...), true, nil
+		}
+	}
+	return "", nil, false, windowsBatchLauncherError(goos, backend, bin)
 }
 
 // bundleKiroCrewShim is the desktop bundle launcher written by
@@ -170,10 +187,11 @@ func (c *Client) run(ctx context.Context, cmd *exec.Cmd) error {
 		}
 	}()
 	waitErr := cmd.Wait()
-	// ErrWaitDelay means the direct process is gone but a descendant still
-	// holds a pipe. The login context is still active, so ctx.Err() would
-	// skip the kill and leave that worker able to write the vault.
-	if ctx.Err() != nil || errors.Is(waitErr, exec.ErrWaitDelay) {
+	// A descendant can still hold a pipe after the launcher exits. Go reports
+	// ErrWaitDelay only when the launcher's own status is success; a nonzero
+	// status hides that and would skip the kill. Any failed wait drops the
+	// rest of the group, and the launcher's error is what the caller sees.
+	if ctx.Err() != nil || waitErr != nil {
 		tree.kill()
 	}
 	close(reaped)
@@ -193,11 +211,14 @@ func (b *syncBuffer) Write(p []byte) (int, error) {
 }
 
 func (c *Client) output(ctx context.Context, args ...string) ([]byte, error) {
-	cmd := c.command(ctx, args...)
+	cmd, err := c.command(ctx, args...)
+	if err != nil {
+		return nil, err
+	}
 	var buf syncBuffer
 	cmd.Stdout = &buf
 	cmd.Stderr = &buf
-	err := c.run(ctx, cmd)
+	err = c.run(ctx, cmd)
 	return buf.Bytes(), err
 }
 
@@ -287,7 +308,10 @@ func (c *Client) Login(ctx context.Context, onDeviceFlow func(DeviceFlow) error)
 	})
 	stdout := &loginOutput{client: c, parser: parser, cancel: cancel}
 	stderr := &loginOutput{client: c, parser: parser, cancel: cancel}
-	cmd := c.command(loginCtx, c.LoginArgs()...)
+	cmd, cmdErr := c.command(loginCtx, c.LoginArgs()...)
+	if cmdErr != nil {
+		return cmdErr
+	}
 	// With Writer outputs, os/exec owns the reader goroutines and Wait drains
 	// both streams before returning. No StdoutPipe/Wait close-before-read race.
 	cmd.Stdout, cmd.Stderr = stdout, stderr

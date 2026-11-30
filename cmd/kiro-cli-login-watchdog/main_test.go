@@ -17,6 +17,7 @@ import (
 )
 
 func TestMain(m *testing.M) {
+	blockBeforeStart = holdBeforeStartForTest
 	if os.Getenv("KCLW_MAIN_HELPER") == "1" && len(os.Args) > 1 {
 		action := os.Args[1]
 		kas := action == "kas" && len(os.Args) > 2
@@ -43,6 +44,31 @@ func TestMain(m *testing.M) {
 				os.Exit(2)
 			case "kas-help-wait":
 				time.Sleep(time.Minute)
+			case "kas-help-hold":
+				marker := filepath.Join(os.Getenv("KCLW_STATE_DIR"), "help-probed")
+				file, err := os.OpenFile(marker, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+				if err == nil {
+					_ = file.Close()
+					fmt.Println("usage: kirocrew kas [-h] {install,status,remove,login,whoami,logout,route} ...")
+					os.Exit(0)
+				}
+				if !os.IsExist(err) {
+					os.Exit(2)
+				}
+				ln, err := net.Listen("tcp", "127.0.0.1:0")
+				if err != nil {
+					os.Exit(2)
+				}
+				if os.WriteFile(filepath.Join(os.Getenv("KCLW_STATE_DIR"), "probe-addr"), []byte(ln.Addr().String()), 0o600) != nil {
+					os.Exit(2)
+				}
+				for {
+					conn, err := ln.Accept()
+					if err != nil {
+						os.Exit(0)
+					}
+					_ = conn.Close()
+				}
 			case "kas-help-slow-child":
 				// The parent's preflight is fast; only the detached child's probe
 				// exceeds the old five-second readiness budget.
@@ -388,6 +414,70 @@ func TestStartReturnsPromptlyWhenChildExits(t *testing.T) {
 	}
 }
 
+// holdBeforeStartForTest is installed by TestMain. It is not part of the
+// shipped binary: an environment variable cannot open this listener.
+func holdBeforeStartForTest(ctx context.Context) error {
+	marker := os.Getenv("KCLW_BLOCK_BEFORE_START")
+	if marker == "" {
+		return nil
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return err
+	}
+	defer func() { _ = ln.Close() }()
+	if err := os.WriteFile(marker, []byte(ln.Addr().String()), 0o600); err != nil {
+		return err
+	}
+	accepted := make(chan net.Conn, 1)
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		accepted <- conn
+	}()
+	var conn net.Conn
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case conn = <-accepted:
+	}
+	defer func() { _ = conn.Close() }()
+	if err := os.WriteFile(marker+".ready", []byte("1"), 0o600); err != nil {
+		return err
+	}
+	readDone := make(chan struct{})
+	go func() {
+		var one [1]byte
+		_, _ = conn.Read(one[:])
+		close(readDone)
+	}()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-readDone:
+		return ctx.Err()
+	}
+}
+
+func TestProductionStartupIgnoresBlockVariable(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "precious")
+	if err := os.WriteFile(path, []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("KCLW_BLOCK_BEFORE_START", path)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := defaultBlockBeforeStart(ctx); err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(path)
+	if err != nil || string(got) != "keep" {
+		t.Fatalf("startup hook rewrote %q (%v)", got, err)
+	}
+}
+
 func TestSignalAfterProbeDoesNotStart(t *testing.T) {
 	for _, command := range []string{"start", "run"} {
 		t.Run(command, func(t *testing.T) {
@@ -466,6 +556,61 @@ func waitForPause(t *testing.T, pause, pidPath string) {
 		time.Sleep(5 * time.Millisecond)
 	}
 	t.Fatal("startup did not reach the post-probe barrier")
+}
+
+func TestInterruptDuringChildProbeAbortsStart(t *testing.T) {
+	exe, dir := helperEnvironment(t, "kas-help-hold")
+	t.Setenv("KCLW_BACKEND", "kas")
+	t.Setenv("KCLW_KIROCREW_BIN", exe)
+	t.Setenv("KCLW_KIRO_BIN", "must-not-resolve-kiro-cli")
+	t.Setenv("KCLW_COMMAND_TIMEOUT", "30s")
+	cmd := exec.Command(exe, "start")
+	armSignalTarget(cmd)
+	var output strings.Builder
+	cmd.Stdout = &output
+	cmd.Stderr = &output
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	finished := false
+	t.Cleanup(func() {
+		if finished || cmd.Process == nil {
+			return
+		}
+		_ = cmd.Process.Kill()
+		_, _ = cmd.Process.Wait()
+	})
+	address := string(waitForFile(t, filepath.Join(dir, "probe-addr")))
+	conn, err := net.DialTimeout("tcp", address, time.Second)
+	if err != nil {
+		t.Fatalf("child probe not active: %v", err)
+	}
+	_ = conn.Close()
+	if err = interruptStartup(cmd); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	select {
+	case err = <-done:
+		finished = true
+		if err == nil || !strings.Contains(output.String(), "startup interrupted") {
+			t.Fatalf("start err=%v output=%s", err, output.String())
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("readiness wait ignored the interrupt")
+	}
+	lock, lockErr := daemon.Acquire(filepath.Join(dir, "watchdog.pid.control.lock"))
+	if lockErr != nil {
+		t.Fatalf("lifecycle lock still held: %v", lockErr)
+	}
+	if err := lock.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if again, err := net.DialTimeout("tcp", address, 200*time.Millisecond); err == nil {
+		_ = again.Close()
+		t.Fatal("child probe survived the interrupted start")
+	}
 }
 
 func TestKASStopReapsLoginLauncherChild(t *testing.T) {

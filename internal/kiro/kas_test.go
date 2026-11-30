@@ -168,7 +168,10 @@ func runKASHelper(args []string) int {
 			return runLoginLauncher()
 		}
 		if mode == "stdout-orphan" {
-			return runStdoutOrphan()
+			return runStdoutOrphan(0)
+		}
+		if mode == "stdout-orphan-fail" {
+			return runStdoutOrphan(7)
 		}
 		if mode == "stdout-hold" {
 			conn := dialExitSignal()
@@ -208,7 +211,7 @@ func stripBundledPythonArgs(args []string) []string {
 
 // runStdoutOrphan exits after starting the worker, leaving that worker
 // holding the inherited stdout pipe.
-func runStdoutOrphan() int {
+func runStdoutOrphan(code int) int {
 	exe, err := os.Executable()
 	if err != nil {
 		return 2
@@ -220,7 +223,7 @@ func runStdoutOrphan() int {
 	if err = cmd.Start(); err != nil {
 		return 2
 	}
-	return 0
+	return code
 }
 
 // runLoginLauncher is the desktop shim: it starts the worker that owns the
@@ -413,7 +416,10 @@ func TestBundledLauncherPreservesStartURL(t *testing.T) {
 	c.identityURL = url
 	c.region = "ap-northeast-1"
 	if runtime.GOOS != "windows" {
-		got := c.command(context.Background(), c.LoginArgs()...)
+		got, err := c.command(context.Background(), c.LoginArgs()...)
+		if err != nil {
+			t.Fatal(err)
+		}
 		if got.Path != shim {
 			t.Fatalf("non-Windows launcher rewritten to %s", got.Path)
 		}
@@ -446,9 +452,12 @@ func TestCustomCmdLauncherIsNotBypassed(t *testing.T) {
 		c := kasClient(t, "healthy", nil)
 		c.backend = backend
 		c.bin = shim
-		got := c.command(context.Background(), "whoami")
-		if got.Path != shim {
+		got, err := c.command(context.Background(), "whoami")
+		if err == nil && got.Path != shim {
 			t.Fatalf("%s bypassed custom launcher: %s", backend, got.Path)
+		}
+		if runtime.GOOS == "windows" && err == nil {
+			t.Fatalf("%s accepted an unrecognized batch launcher", backend)
 		}
 	}
 	if runtime.GOOS == "windows" {
@@ -534,13 +543,58 @@ func copyExecutable(t *testing.T, dst string) {
 }
 
 func TestLoginPipeDelayKillsStdoutWorker(t *testing.T) {
-	conn := listenForDescendant(t)
-	c := kasClient(t, "stdout-orphan", nil)
-	err := c.Login(context.Background(), nil)
-	if !errors.Is(err, exec.ErrWaitDelay) {
-		t.Fatalf("err=%v", err)
+	for _, mode := range []string{"stdout-orphan", "stdout-orphan-fail"} {
+		t.Run(mode, func(t *testing.T) {
+			conn := listenForDescendant(t)
+			c := kasClient(t, mode, nil)
+			err := c.Login(context.Background(), nil)
+			var exitErr *exec.ExitError
+			switch mode {
+			case "stdout-orphan":
+				if !errors.Is(err, exec.ErrWaitDelay) {
+					t.Fatalf("err=%v", err)
+				}
+			default:
+				if !errors.As(err, &exitErr) || exitErr.ExitCode() != 7 || errors.Is(err, exec.ErrWaitDelay) {
+					t.Fatalf("err=%v", err)
+				}
+			}
+			requireDescendantEOF(t, <-conn)
+		})
 	}
-	requireDescendantEOF(t, <-conn)
+}
+
+func TestReplacedBundleShimIsRejected(t *testing.T) {
+	root := t.TempDir()
+	python := filepath.Join(root, "python.exe")
+	if err := os.WriteFile(python, []byte("x"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	shim := filepath.Join(root, "bin", "kirocrew.cmd")
+	if err := os.MkdirAll(filepath.Dir(shim), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(shim, []byte(bundleKiroCrewShim), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	path, _, scrub, err := resolveExecutable("windows", config.BackendKAS, shim, []string{"kas", "whoami"})
+	if err != nil || !scrub || filepath.Base(path) != "python.exe" {
+		t.Fatalf("path=%s scrub=%v err=%v", path, scrub, err)
+	}
+	custom := "@echo off\r\nset \"KIROCREW_HOME=D:\\other-vault\"\r\n"
+	if err := os.WriteFile(shim, []byte(custom), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, err = resolveExecutable("windows", config.BackendKAS, shim, []string{"kas", "login"}); err == nil {
+		t.Fatal("replaced batch launcher was accepted")
+	}
+	if runtime.GOOS == "windows" {
+		c := kasClient(t, "healthy", nil)
+		c.bin = shim
+		if _, err := c.command(context.Background(), "whoami"); err == nil {
+			t.Fatal("command constructed an unrecognized batch launcher")
+		}
+	}
 }
 
 func TestKASLoginTimeoutKillsLauncherChild(t *testing.T) {

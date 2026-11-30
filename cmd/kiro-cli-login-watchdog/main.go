@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"log"
-	"net"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -192,9 +191,14 @@ func startDaemon(ctx context.Context, cfg config.Config) error {
 	timer := time.NewTimer(daemonReadinessBudget(cfg))
 	defer timer.Stop()
 	select {
+	case <-ctx.Done():
+		return abortPendingStart(cmd, exitCh, ctx.Err())
 	case err := <-exitCh:
 		return daemonExitedBeforeReady(err, cfg.LogFile)
 	case <-readyCh:
+		if err := ctx.Err(); err != nil {
+			return abortPendingStart(cmd, exitCh, err)
+		}
 		fmt.Printf("started kiro-cli-login-watchdog (pid %d)\nlog: %s\n", pid, cfg.LogFile)
 		return nil
 	case <-timer.C:
@@ -222,6 +226,20 @@ func daemonReadinessBudget(cfg config.Config) time.Duration {
 		budget += cfg.CommandTimeout
 	}
 	return budget
+}
+
+// abortPendingStart stops the detached child and waits until it has exited,
+// so its capability probe is reaped before the lifecycle lock is released.
+func abortPendingStart(cmd *exec.Cmd, exitCh <-chan error, cause error) error {
+	if cmd.Process != nil {
+		if runtime.GOOS == "windows" || cmd.Process.Signal(syscall.SIGTERM) != nil {
+			_ = cmd.Process.Kill()
+		}
+	}
+	if childErr := <-exitCh; childErr != nil {
+		return fmt.Errorf("startup interrupted: %v: %w", childErr, cause)
+	}
+	return fmt.Errorf("startup interrupted: %w", cause)
 }
 
 func daemonExitedBeforeReady(err error, logFile string) error {
@@ -291,54 +309,13 @@ func statusDaemon(cfg config.Config) error {
 	return nil
 }
 
-// blockBeforeStart holds the process after preflight when
-// KCLW_BLOCK_BEFORE_START names a file. The test learns the listen address
-// from that file, connects, and then signals. A cancelled context returns
-// before any daemon state is published.
-func blockBeforeStart(ctx context.Context) error {
-	marker := os.Getenv("KCLW_BLOCK_BEFORE_START")
-	if marker == "" {
-		return nil
-	}
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		return err
-	}
-	defer func() { _ = ln.Close() }()
-	if err := os.WriteFile(marker, []byte(ln.Addr().String()), 0o600); err != nil {
-		return err
-	}
-	accepted := make(chan net.Conn, 1)
-	go func() {
-		conn, err := ln.Accept()
-		if err != nil {
-			return
-		}
-		accepted <- conn
-	}()
-	var conn net.Conn
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case conn = <-accepted:
-	}
-	defer func() { _ = conn.Close() }()
-	if err := os.WriteFile(marker+".ready", []byte("1"), 0o600); err != nil {
-		return err
-	}
-	readDone := make(chan struct{})
-	go func() {
-		var one [1]byte
-		_, _ = conn.Read(one[:])
-		close(readDone)
-	}()
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-readDone:
-		return ctx.Err()
-	}
-}
+// defaultBlockBeforeStart is what the shipped binary calls. Tests replace
+// blockBeforeStart from TestMain; this function never reads the environment.
+func defaultBlockBeforeStart(context.Context) error { return nil }
+
+// blockBeforeStart is a no-op in the shipped binary. Tests replace it from
+// TestMain so a production environment cannot pause startup or rewrite a file.
+var blockBeforeStart = defaultBlockBeforeStart
 
 func signalContext() (context.Context, context.CancelFunc) {
 	if runtime.GOOS == "windows" {

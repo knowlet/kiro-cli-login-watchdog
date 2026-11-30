@@ -67,7 +67,10 @@ var kasCommandChoicesRE = regexp.MustCompile(`\{([^{}]+)\}`)
 // "usage:" heading through gettext, and LANGUAGE overrides LC_ALL, so a
 // localized parent would hide the subcommand list from kasUsage.
 func (c *Client) readKASHelp(ctx context.Context) ([]byte, error) {
-	cmd := c.command(ctx, "--help")
+	cmd, err := c.command(ctx, "--help")
+	if err != nil {
+		return nil, err
+	}
 	base := os.Environ()
 	if cmd.Env != nil {
 		base = cmd.Env
