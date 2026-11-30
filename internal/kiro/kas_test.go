@@ -11,6 +11,7 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"reflect"
 	"strconv"
 	"strings"
@@ -23,14 +24,23 @@ import (
 // Re-exec the test binary: exercise argv, pipes and cancellation on every CI OS
 // without KiroCrew, a shell, network access or a real credential store.
 func runKASHelper(args []string) int {
-	if len(args) < 2 || args[0] != "kas" {
-		return 90
-	}
 	if raw := os.Getenv("KCLW_KAS_EXPECT"); raw != "" {
 		var want []string
 		if json.Unmarshal([]byte(raw), &want) != nil || !reflect.DeepEqual(args, want) {
 			return 91
 		}
+	}
+	if os.Getenv("KCLW_KAS_SCRUB") == "1" {
+		for _, entry := range os.Environ() {
+			key, _, ok := strings.Cut(entry, "=")
+			if ok && (strings.EqualFold(key, "PYTHONPATH") || strings.EqualFold(key, "PYTHONHOME")) {
+				return 94
+			}
+		}
+	}
+	args = stripBundledPythonArgs(args)
+	if len(args) < 2 || args[0] != "kas" {
+		return 90
 	}
 	if want := os.Getenv("KCLW_KAS_HOME"); want != "" && os.Getenv("KIROCREW_HOME") != want {
 		return 92
@@ -153,6 +163,17 @@ func runKASHelper(args []string) int {
 		fmt.Println("Signed in to Kiro Crew: BuilderId (builder_id)")
 		return 0
 	case "login":
+		if mode == "launcher-hold" {
+			return runLoginLauncher()
+		}
+		if mode == "login-hold" {
+			conn := dialExitSignal()
+			if conn != nil {
+				defer func() { _ = conn.Close() }()
+			}
+			time.Sleep(30 * time.Second)
+			return 0
+		}
 		// The exact upstream prompt, including a URL that has neither /device nor
 		// user_code. Its code arrives on the following line.
 		fmt.Println("Open https://example.test/activate in a browser on any device")
@@ -164,6 +185,37 @@ func runKASHelper(args []string) int {
 		return 0
 	}
 	return 93
+}
+
+func stripBundledPythonArgs(args []string) []string {
+	if len(args) >= 4 && args[0] == "-s" && args[1] == "-P" && args[2] == "-m" && args[3] == "kiro_crew" {
+		return args[4:]
+	}
+	return args
+}
+
+// runLoginLauncher is the desktop shim: it starts the worker that owns the
+// pending login and waits. Killing only this process leaves that worker alive.
+func runLoginLauncher() int {
+	exe, err := os.Executable()
+	if err != nil {
+		return 2
+	}
+	cmd := exec.Command(exe, "kas", "login")
+	cmd.Env = append(os.Environ(), "KCLW_KAS_CASE=login-hold")
+	null, err := os.Open(os.DevNull)
+	if err != nil {
+		return 2
+	}
+	defer func() { _ = null.Close() }()
+	cmd.Stdin = null
+	cmd.Stdout = null
+	cmd.Stderr = null
+	if err = cmd.Start(); err != nil {
+		return 2
+	}
+	_ = cmd.Wait()
+	return 0
 }
 
 // dialExitSignal keeps a TCP connection open until this process exits.
@@ -312,6 +364,74 @@ func TestKASDeviceFlowAndRedaction(t *testing.T) {
 	if !strings.Contains(logs.String(), "kirocrew kas:") {
 		t.Fatal("missing KAS log label")
 	}
+}
+
+func TestBundledLauncherPreservesStartURL(t *testing.T) {
+	url := "https://d-example.awsapps.com/start?directory_id=d-example&client_id=abc"
+	root := t.TempDir()
+	python := filepath.Join(root, "python.exe")
+	copyExecutable(t, python)
+	shim := filepath.Join(root, "bin", "kirocrew.cmd")
+	if err := os.MkdirAll(filepath.Dir(shim), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// The real desktop shim. cmd.exe splits %* on an unquoted ampersand, so
+	// executing this file cannot deliver the start URL as one argument.
+	body := "@echo off\r\nsetlocal\r\nset \"PYTHONPATH=\"\r\nset \"PYTHONHOME=\"\r\n\"%~dp0..\\python.exe\" -s -P -m kiro_crew %*\r\n"
+	if err := os.WriteFile(shim, []byte(body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PYTHONPATH", "injected")
+	t.Setenv("PYTHONHOME", "injected")
+	t.Setenv("KCLW_KAS_SCRUB", "1")
+	c := kasClient(t, "healthy", nil)
+	c.bin = shim
+	c.authMethod = config.AuthIdentityCenter
+	c.identityURL = url
+	c.region = "ap-northeast-1"
+	expectKASArgs(t, "-s", "-P", "-m", "kiro_crew", "kas", "login", "--provider", "idc", "--start-url", url, "--region", "ap-northeast-1")
+	if err := c.Login(context.Background(), nil); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func copyExecutable(t *testing.T, dst string) {
+	t.Helper()
+	src, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	in, err := os.Open(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = in.Close() }()
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o755)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = io.Copy(out, in); err != nil {
+		_ = out.Close()
+		t.Fatal(err)
+	}
+	if err = out.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestKASLoginTimeoutKillsLauncherChild(t *testing.T) {
+	conn := listenForDescendant(t)
+	c := kasClient(t, "launcher-hold", nil)
+	c.loginTimeout = 2 * time.Second
+	started := time.Now()
+	err := c.Login(context.Background(), nil)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("elapsed=%s err=%v", time.Since(started), err)
+	}
+	if time.Since(started) > 5*time.Second {
+		t.Fatalf("login returned after %s", time.Since(started))
+	}
+	requireDescendantEOF(t, <-conn)
 }
 
 func TestKASLoginCancellation(t *testing.T) {

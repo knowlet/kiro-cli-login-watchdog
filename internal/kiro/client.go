@@ -7,9 +7,12 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/knowlet/kiro-cli-login-watchdog/internal/config"
@@ -41,14 +44,114 @@ func New(cfg config.Config, logger *log.Logger) *Client {
 // command deliberately uses argv, never a shell. bin is trusted local operator
 // configuration (KCLW_KIRO_BIN / KCLW_KIROCREW_BIN), not CLI output or
 // notification input. Do not split it on spaces: a path can contain spaces.
+//
+// The Windows desktop bundle's kirocrew.cmd is a cmd.exe shim. cmd.exe splits
+// an unquoted ampersand before Python starts, so a bundled shim is replaced
+// by the adjacent python.exe and the shim's own -s -P -m kiro_crew invocation.
 func (c *Client) command(ctx context.Context, args ...string) *exec.Cmd {
 	if c.backend == config.BackendKAS {
 		args = append([]string{"kas"}, args...)
 	}
-	cmd := exec.CommandContext(ctx, c.bin, args...)
+	bin := c.bin
+	if python, ok := bundledKiroCrewPython(c.bin); ok {
+		bin = python
+		args = append([]string{"-s", "-P", "-m", "kiro_crew"}, args...)
+	}
+	cmd := exec.CommandContext(ctx, bin, args...)
 	// Bound waiting on descriptors inherited by a misbehaving descendant.
 	cmd.WaitDelay = 2 * time.Second
+	if bin != c.bin {
+		// The shim clears PYTHONPATH and PYTHONHOME before starting Python.
+		cmd.Env = withoutPythonLauncherEnv(os.Environ())
+	}
 	return cmd
+}
+
+// bundledKiroCrewPython reports the interpreter named by the desktop bundle's
+// bin\kirocrew.cmd or Scripts\kirocrew.cmd: "%~dp0..\python.exe".
+func bundledKiroCrewPython(bin string) (string, bool) {
+	if !strings.EqualFold(filepath.Base(bin), "kirocrew.cmd") {
+		return "", false
+	}
+	python := filepath.Clean(filepath.Join(filepath.Dir(bin), "..", "python.exe"))
+	info, err := os.Stat(python)
+	if err != nil || !info.Mode().IsRegular() {
+		return "", false
+	}
+	return python, true
+}
+
+func withoutPythonLauncherEnv(env []string) []string {
+	filtered := make([]string, 0, len(env))
+	for _, entry := range env {
+		key, _, ok := strings.Cut(entry, "=")
+		if ok && (strings.EqualFold(key, "PYTHONPATH") || strings.EqualFold(key, "PYTHONHOME")) {
+			continue
+		}
+		filtered = append(filtered, entry)
+	}
+	return filtered
+}
+
+// run executes cmd. KAS authentication commands kill the whole process tree
+// when ctx ends: kirocrew.cmd's Python child otherwise keeps polling and can
+// write the vault after the direct child is gone. WaitDelay only stops the
+// wait for inherited pipes.
+func (c *Client) run(ctx context.Context, cmd *exec.Cmd) error {
+	if c.backend != config.BackendKAS {
+		return cmd.Run()
+	}
+	tree, err := armProbeTree(cmd)
+	if err != nil {
+		return err
+	}
+	defer tree.release()
+	if err = cmd.Start(); err != nil {
+		return err
+	}
+	if err = tree.started(); err != nil {
+		tree.kill()
+		_ = cmd.Wait()
+		return err
+	}
+	reaped := make(chan struct{})
+	stopped := make(chan struct{})
+	go func() {
+		defer close(stopped)
+		select {
+		case <-ctx.Done():
+			runProbeCancelHook()
+			tree.kill()
+		case <-reaped:
+		}
+	}()
+	waitErr := cmd.Wait()
+	if ctx.Err() != nil {
+		tree.kill()
+	}
+	close(reaped)
+	waitForProbeStop(stopped)
+	return waitErr
+}
+
+type syncBuffer struct {
+	mu sync.Mutex
+	bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.Buffer.Write(p)
+}
+
+func (c *Client) output(ctx context.Context, args ...string) ([]byte, error) {
+	cmd := c.command(ctx, args...)
+	var buf syncBuffer
+	cmd.Stdout = &buf
+	cmd.Stderr = &buf
+	err := c.run(ctx, cmd)
+	return buf.Bytes(), err
 }
 
 func (c *Client) commandName() string {
@@ -74,7 +177,7 @@ func (c *Client) WhoAmI(ctx context.Context) (bool, string, error) {
 	// Keep the health check compatible with Kiro CLI versions that do not support
 	// `whoami --format json`. We only need the exit status plus the explicit
 	// logged-out diagnostic; structured output is unnecessary here.
-	out, err := c.command(commandCtx, "whoami").CombinedOutput()
+	out, err := c.output(commandCtx, "whoami")
 	output := strings.TrimSpace(string(out))
 	if commandCtx.Err() != nil {
 		return false, output, fmt.Errorf("%s whoami interrupted: %w", c.commandName(), commandCtx.Err())
@@ -108,7 +211,7 @@ func isLoggedOut(output string) bool {
 func (c *Client) Logout(ctx context.Context) error {
 	commandCtx, cancel := context.WithTimeout(ctx, c.commandTimeout)
 	defer cancel()
-	_, err := c.command(commandCtx, "logout").CombinedOutput()
+	_, err := c.output(commandCtx, "logout")
 	if commandCtx.Err() != nil {
 		return fmt.Errorf("%s logout interrupted: %w", c.commandName(), commandCtx.Err())
 	}
@@ -142,7 +245,7 @@ func (c *Client) Login(ctx context.Context, onDeviceFlow func(DeviceFlow) error)
 	// both streams before returning. No StdoutPipe/Wait close-before-read race.
 	cmd.Stdout, cmd.Stderr = stdout, stderr
 	stopFallback := startDeviceFlowFallback(loginCtx, parser)
-	waitErr := cmd.Run()
+	waitErr := c.run(loginCtx, cmd)
 	// Join the waiter before reading parser errors or returning to the caller.
 	stopFallback()
 	stdout.flush()

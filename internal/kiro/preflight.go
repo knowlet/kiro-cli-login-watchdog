@@ -54,7 +54,11 @@ var kasCommandChoicesRE = regexp.MustCompile(`\{([^{}]+)\}`)
 // localized parent would hide the subcommand list from kasUsage.
 func (c *Client) readKASHelp(ctx context.Context) ([]byte, error) {
 	cmd := c.command(ctx, "--help")
-	cmd.Env = cLocaleEnv(os.Environ())
+	base := os.Environ()
+	if cmd.Env != nil {
+		base = cmd.Env
+	}
+	cmd.Env = cLocaleEnv(base)
 	return combinedOutputLimited(ctx, cmd, kasHelpProbeLimit)
 }
 

@@ -68,7 +68,7 @@ func TestMain(m *testing.M) {
 			}
 			os.Exit(0)
 		case "whoami":
-			if os.Getenv("KCLW_MAIN_CASE") == "login-hang" {
+			if os.Getenv("KCLW_MAIN_CASE") == "login-hang" || os.Getenv("KCLW_MAIN_CASE") == "login-launcher" {
 				message := "Not logged in"
 				if kas {
 					message = "Not signed in to Kiro Crew."
@@ -79,6 +79,29 @@ func TestMain(m *testing.M) {
 			fmt.Println(`{"authenticated":true}`)
 			os.Exit(0)
 		case "login":
+			if os.Getenv("KCLW_MAIN_CASE") == "login-launcher" {
+				// The desktop shim starts Python and waits. The worker, not this
+				// process, owns the pending login.
+				exe, err := os.Executable()
+				if err != nil {
+					os.Exit(2)
+				}
+				cmd := exec.Command(exe, "kas", "login")
+				cmd.Env = append(os.Environ(), "KCLW_MAIN_CASE=login-hang")
+				null, err := os.Open(os.DevNull)
+				if err != nil {
+					os.Exit(2)
+				}
+				defer func() { _ = null.Close() }()
+				cmd.Stdin = null
+				cmd.Stdout = null
+				cmd.Stderr = null
+				if err = cmd.Start(); err != nil {
+					os.Exit(2)
+				}
+				_ = cmd.Wait()
+				os.Exit(0)
+			}
 			// A listener proves the actual login child exited, rather than relying on
 			// PID liveness or on a heartbeat whose timing could make a flaky test.
 			listener, err := net.Listen("tcp4", "127.0.0.1:0")
@@ -355,6 +378,26 @@ func TestStartReturnsPromptlyWhenChildExits(t *testing.T) {
 	logs, readErr := os.ReadFile(filepath.Join(dir, "watchdog.log"))
 	if readErr != nil || !strings.Contains(string(logs), "exit status 2") {
 		t.Fatalf("child probe failure not recorded: %v\n%s", readErr, logs)
+	}
+}
+
+func TestKASStopReapsLoginLauncherChild(t *testing.T) {
+	exe, dir := helperEnvironment(t, "login-launcher")
+	t.Setenv("KCLW_BACKEND", "kas")
+	t.Setenv("KCLW_KIROCREW_BIN", exe)
+	t.Setenv("KCLW_KIRO_BIN", "must-not-resolve-kiro-cli")
+	requireCommand(t, exe, "start")
+	t.Cleanup(func() { _, _ = invoke(exe, "stop") })
+	address := string(waitForFile(t, filepath.Join(dir, "child-address")))
+	conn, err := net.DialTimeout("tcp", address, time.Second)
+	if err != nil {
+		t.Fatalf("login worker not active: %v", err)
+	}
+	_ = conn.Close()
+	requireCommand(t, exe, "stop")
+	if conn, err = net.DialTimeout("tcp", address, 200*time.Millisecond); err == nil {
+		_ = conn.Close()
+		t.Fatal("login worker survived stop")
 	}
 }
 
