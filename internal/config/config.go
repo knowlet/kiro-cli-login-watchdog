@@ -94,15 +94,6 @@ func Load() (Config, error) {
 			return Config{}, fmt.Errorf("KCLW_LOG_FILE: %w", err)
 		}
 	}
-	if err := literalTildePath(cfg.StateDir); err != nil {
-		return Config{}, fmt.Errorf("state directory: %w", err)
-	}
-	if err := literalTildePath(cfg.PIDFile); err != nil {
-		return Config{}, fmt.Errorf("pid file: %w", err)
-	}
-	if err := literalTildePath(cfg.LogFile); err != nil {
-		return Config{}, fmt.Errorf("log file: %w", err)
-	}
 
 	return cfg, nil
 }
@@ -176,21 +167,33 @@ func boolEnv(key string, fallback bool) (bool, error) {
 func defaultStateDir() (string, error) {
 	if runtime.GOOS == "windows" || runtime.GOOS == "darwin" {
 		if dir, err := os.UserConfigDir(); err == nil && dir != "" {
+			if err := unexpandedTilde(dir); err != nil {
+				return "", err
+			}
 			return filepath.Join(dir, "kiro-cli-login-watchdog"), nil
 		}
 	}
 	if stateHome := strings.TrimSpace(os.Getenv("XDG_STATE_HOME")); stateHome != "" {
+		if err := unexpandedTilde(stateHome); err != nil {
+			return "", err
+		}
 		return filepath.Join(stateHome, "kiro-cli-login-watchdog"), nil
 	}
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return "", err
 	}
+	if !filepath.IsAbs(home) {
+		return "", fmt.Errorf("home directory %q is not absolute", home)
+	}
 	return filepath.Join(home, ".local", "state", "kiro-cli-login-watchdog"), nil
 }
 
 func expandHome(path string) (string, error) {
 	if path != "~" && !strings.HasPrefix(path, "~/") && !strings.HasPrefix(path, `~\`) {
+		if err := unexpandedTilde(path); err != nil {
+			return "", err
+		}
 		return path, nil
 	}
 	home, err := os.UserHomeDir()
@@ -201,7 +204,7 @@ func expandHome(path string) (string, error) {
 		return "", fmt.Errorf("home directory %q is not absolute", home)
 	}
 	if path == "~" {
-		return filepath.Clean(home), nil
+		return home, nil
 	}
 	expanded := filepath.Join(home, path[2:])
 	if !filepath.IsAbs(expanded) {
@@ -210,7 +213,7 @@ func expandHome(path string) (string, error) {
 	return expanded, nil
 }
 
-func literalTildePath(path string) error {
+func unexpandedTilde(path string) error {
 	if strings.HasPrefix(path, "~") {
 		return fmt.Errorf("unexpanded tilde path %q", path)
 	}

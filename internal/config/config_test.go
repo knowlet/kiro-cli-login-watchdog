@@ -1,8 +1,10 @@
 package config
 
 import (
+	"fmt"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 )
 
@@ -122,15 +124,23 @@ func TestLoadTildePathsWithoutHomeFail(t *testing.T) {
 }
 
 func TestLoadTildePathRejectsNonAbsoluteHome(t *testing.T) {
-	for _, key := range []string{"HOME", "USERPROFILE"} {
-		t.Setenv(key, "~")
-	}
-	t.Setenv("KCLW_PID_FILE", "")
-	t.Setenv("KCLW_LOG_FILE", "")
-	t.Setenv("KCLW_STATE_DIR", "~/state")
-	cfg, err := Load()
-	if err == nil {
-		t.Fatalf("Load accepted StateDir=%q from a non-absolute home", cfg.StateDir)
+	for _, home := range []string{"~", "relative-home"} {
+		t.Run(home, func(t *testing.T) {
+			for _, key := range []string{"HOME", "USERPROFILE"} {
+				t.Setenv(key, home)
+			}
+			t.Setenv("KCLW_PID_FILE", "")
+			t.Setenv("KCLW_LOG_FILE", "")
+			t.Setenv("KCLW_STATE_DIR", "~/state")
+			_, err := Load()
+			if err == nil {
+				t.Fatal("Load accepted a tilde state directory from a non-absolute home")
+			}
+			want := fmt.Sprintf("home directory %q is not absolute", home)
+			if !strings.Contains(err.Error(), want) {
+				t.Fatalf("Load error = %q, want it to contain %q", err, want)
+			}
+		})
 	}
 }
 
@@ -168,10 +178,55 @@ func TestLoadXDGLiteralTildeFails(t *testing.T) {
 	for _, key := range []string{"HOME", "USERPROFILE", "AppData", "XDG_CONFIG_HOME", "KCLW_STATE_DIR", "KCLW_PID_FILE", "KCLW_LOG_FILE"} {
 		t.Setenv(key, "")
 	}
-	t.Setenv("XDG_STATE_HOME", "~/xdg")
-	cfg, err := Load()
+	const stateHome = "~/xdg"
+	t.Setenv("XDG_STATE_HOME", stateHome)
+	_, err := Load()
 	if err == nil {
-		t.Fatalf("Load accepted XDG state dir %q", cfg.StateDir)
+		t.Fatal("Load accepted an unexpanded XDG state directory")
+	}
+	if !strings.Contains(err.Error(), stateHome) {
+		t.Fatalf("Load error = %q, want it to name %s", err, stateHome)
+	}
+}
+
+func TestLoadBareTildeKeepsHomeVerbatim(t *testing.T) {
+	home := "/srv/link/../user"
+	if runtime.GOOS == "windows" {
+		home = `C:\srv\link\..\user`
+	}
+	for _, key := range []string{"HOME", "USERPROFILE"} {
+		t.Setenv(key, home)
+	}
+	t.Setenv("KCLW_PID_FILE", "")
+	t.Setenv("KCLW_LOG_FILE", "")
+	t.Setenv("KCLW_STATE_DIR", "~")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.StateDir != home {
+		t.Errorf("StateDir = %q, want %q", cfg.StateDir, home)
+	}
+}
+
+func TestLoadDotSlashTildeStateDir(t *testing.T) {
+	for _, key := range []string{"KCLW_PID_FILE", "KCLW_LOG_FILE"} {
+		t.Setenv(key, "")
+	}
+	const stateDir = "./~cache"
+	t.Setenv("KCLW_STATE_DIR", stateDir)
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load %s: %v", stateDir, err)
+	}
+	if cfg.StateDir != stateDir {
+		t.Errorf("StateDir = %q, want %q", cfg.StateDir, stateDir)
+	}
+	if want := filepath.Join(stateDir, "watchdog.pid"); cfg.PIDFile != want {
+		t.Errorf("PIDFile = %q, want %q", cfg.PIDFile, want)
+	}
+	if want := filepath.Join(stateDir, "watchdog.log"); cfg.LogFile != want {
+		t.Errorf("LogFile = %q, want %q", cfg.LogFile, want)
 	}
 }
 
