@@ -13,9 +13,14 @@ claim that Telegram currently issues malicious redirects or was compromised.
 Reference: https://pkg.go.dev/net/http#Client.Do and
 https://pkg.go.dev/net/http#Client.CheckRedirect.
 
-Reject all redirects with http.ErrUseLastResponse. The original 3xx response
-then goes through the existing sanitized non-2xx error path. No retry,
-recipient, endpoint, timeout, proxy, or credential handling is otherwise changed.
+Reject all redirects with http.ErrUseLastResponse. That sentinel preserves
+the 3xx status when CheckRedirect runs, and the response then goes through
+the existing sanitized non-2xx error path. An unparsable Location, such as
+`/%zz`, takes the generic network-error path: http.Client.Do returns a nil
+response and a parse error before calling CheckRedirect, so with an active
+context Notify reports `send Telegram message: network request failed`
+instead of the HTTP-status error. No retry, recipient, endpoint, timeout,
+proxy, or credential handling is otherwise changed.
 
 A synthetic RoundTripper regression covers 301, 302, 303, 307 and 308. On the
 unmodified base, all five cases follow untrusted.invalid and incorrectly return
