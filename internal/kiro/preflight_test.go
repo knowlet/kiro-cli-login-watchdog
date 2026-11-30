@@ -156,6 +156,46 @@ func killLingerPID(path string) {
 	_ = proc.Kill()
 }
 
+func TestKASHelpProbeKillsDescendantAfterOutputsClose(t *testing.T) {
+	pidPath := filepath.Join(t.TempDir(), "closed.pid")
+	t.Setenv("KCLW_KAS_LINGER_PID", pidPath)
+	c := kasClient(t, "closed-fds-help", nil)
+	c.commandTimeout = 200 * time.Millisecond
+	t.Cleanup(func() { killLingerPID(pidPath) })
+
+	started := time.Now()
+	err := c.CheckCapabilities(context.Background())
+	elapsed := time.Since(started)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("elapsed=%s err=%v", elapsed, err)
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("probe returned after %s; Wait outlived the deadline", elapsed)
+	}
+	pid, readErr := os.ReadFile(pidPath)
+	if readErr != nil {
+		t.Fatalf("descendant was not started: %v", readErr)
+	}
+	n, convErr := strconv.Atoi(strings.TrimSpace(string(pid)))
+	if convErr != nil || n <= 0 {
+		t.Fatalf("descendant pid %q: %v", pid, convErr)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for !descendantExited(n) {
+		if time.Now().After(deadline) {
+			t.Fatalf("descendant pid %d still running after outputs were closed", n)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+func TestKASUsageInvalidUTF8DoesNotPanic(t *testing.T) {
+	help := string([]byte{0xff, 0xff, 0xff, 0xff}) + "Usage: kirocrew kas [-h] {login,whoami,logout} ...\n"
+	if !kasAuthCommandsAvailable(help) {
+		t.Fatal("usage heading after invalid UTF-8 was not found")
+	}
+}
+
 func TestKASChoiceScanStaysLinear(t *testing.T) {
 	var b strings.Builder
 	b.Grow(256*1024 + 64)

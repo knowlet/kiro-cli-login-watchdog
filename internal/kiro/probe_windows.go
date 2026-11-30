@@ -131,7 +131,9 @@ func resumeProcess(pid int) error {
 	}
 	defer syscall.CloseHandle(syscall.Handle(thread))
 	ret, _, err = procResumeThread.Call(thread)
-	if ret == ^uintptr(0) {
+	// ResumeThread returns (DWORD)-1 on failure. The raw uintptr is wider
+	// than that DWORD on 64-bit Windows.
+	if uint32(ret) == ^uint32(0) {
 		return err
 	}
 	return nil

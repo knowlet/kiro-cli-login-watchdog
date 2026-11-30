@@ -108,24 +108,29 @@ func combinedOutputLimited(ctx context.Context, cmd *exec.Cmd, limit int) ([]byt
 	}
 	_ = writer.Close()
 
-	readDone := make(chan struct{})
+	// Stay armed until Wait returns. Outputs can close before the deadline,
+	// so ReadAll returns and Wait is what blocks. CommandContext then kills
+	// only the direct child; the group or job kill still has to run.
+	reaped := make(chan struct{})
 	go func() {
 		select {
 		case <-ctx.Done():
-			// Unblock ReadAll even if a grandchild still holds the write end.
 			_ = reader.Close()
-		case <-readDone:
+			tree.kill()
+		case <-reaped:
 		}
 	}()
 	buf, readErr := io.ReadAll(io.LimitReader(reader, int64(limit)+1))
-	close(readDone)
-	_ = reader.Close()
-
 	exceeded := len(buf) > limit
-	if exceeded || ctx.Err() != nil {
+	if exceeded {
 		tree.kill()
 	}
 	waitErr := cmd.Wait()
+	if ctx.Err() != nil {
+		tree.kill()
+	}
+	close(reaped)
+	_ = reader.Close()
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
@@ -142,7 +147,7 @@ func combinedOutputLimited(ctx context.Context, cmd *exec.Cmd, limit int) ([]byt
 // line, which may wrap across several lines. The help probe forces the C
 // locale so this English heading is what argparse prints.
 func kasUsage(help string) string {
-	start := strings.Index(strings.ToLower(help), "usage:")
+	start := indexUsageHeading(help)
 	if start < 0 {
 		return ""
 	}
@@ -151,6 +156,35 @@ func kasUsage(help string) string {
 		usage = usage[:end]
 	}
 	return usage
+}
+
+// indexUsageHeading finds "usage:" in s. strings.ToLower rewrites invalid
+// UTF-8 as U+FFFD and changes the byte length, so an index into the
+// lowercased string can fall outside s.
+func indexUsageHeading(s string) int {
+	const needle = "usage:"
+	if len(s) < len(needle) {
+		return -1
+	}
+	for i := 0; i+len(needle) <= len(s); i++ {
+		if asciiEqualFold(s[i:i+len(needle)], needle) {
+			return i
+		}
+	}
+	return -1
+}
+
+func asciiEqualFold(s, lower string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if c != lower[i] {
+			return false
+		}
+	}
+	return true
 }
 
 func kasAuthCommandsAvailable(help string) bool {

@@ -70,6 +70,39 @@ func runKASHelper(args []string) int {
 		case "linger-hold":
 			time.Sleep(20 * time.Second)
 			return 0
+		case "closed-fds-help":
+			// Close both output descriptors, then keep a descendant that has
+			// also closed them. The parent's read returns before the deadline
+			// and Wait is what blocks.
+			exe, err := os.Executable()
+			if err != nil {
+				return 2
+			}
+			null, err := os.Open(os.DevNull)
+			if err != nil {
+				return 2
+			}
+			cmd := exec.Command(exe, "kas", "--help")
+			cmd.Env = append(os.Environ(), "KCLW_KAS_CASE=closed-fds-hold")
+			cmd.Stdin = null
+			cmd.Stdout = null
+			cmd.Stderr = null
+			detachLinger(cmd)
+			if err = cmd.Start(); err != nil {
+				return 2
+			}
+			if path := os.Getenv("KCLW_KAS_LINGER_PID"); path != "" {
+				_ = os.WriteFile(path, []byte(strconv.Itoa(cmd.Process.Pid)), 0o600)
+			}
+			_ = os.Stdout.Close()
+			_ = os.Stderr.Close()
+			time.Sleep(30 * time.Second)
+			return 0
+		case "closed-fds-hold":
+			_ = os.Stdout.Close()
+			_ = os.Stderr.Close()
+			time.Sleep(30 * time.Second)
+			return 0
 		}
 		fmt.Println("usage: kirocrew kas [-h] {install,status,remove,login,whoami,logout} ...")
 		return 0
