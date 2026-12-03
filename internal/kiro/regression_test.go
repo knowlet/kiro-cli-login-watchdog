@@ -7,7 +7,10 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"os"
+	"os/exec"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -20,6 +23,17 @@ import (
 // installation. These fixtures run identically in the three native CI jobs.
 func TestMain(m *testing.M) {
 	if os.Getenv("KCLW_KIRO_HELPER") == "1" && len(os.Args) > 1 {
+		// Descendants inherit the login child's stderr. Block in Accept so the
+		// runtime does not treat the holder as a deadlock, and do not fall
+		// through into the test suite. The test kills this process.
+		if os.Args[1] == "hold" {
+			ln, err := net.Listen("tcp4", "127.0.0.1:0")
+			if err != nil {
+				os.Exit(1)
+			}
+			_, _ = ln.Accept()
+			os.Exit(0)
+		}
 		switch os.Args[1] {
 		case "whoami", "logout":
 			switch os.Getenv("KCLW_KIRO_CASE") {
@@ -46,6 +60,21 @@ func TestMain(m *testing.M) {
 			}
 		case "login":
 			switch os.Getenv("KCLW_KIRO_CASE") {
+			case "success-held-stderr":
+				// Print the unterminated prompt, then leave stderr open in a
+				// descendant and exit 0. The parent's WaitDelay must observe
+				// that held pipe.
+				exitZeroWithHeldStderr()
+			case "failed-pending-stdout", "failed-pending-stderr", "success-pending-stdout", "success-pending-stderr":
+				out := os.Stdout
+				mode := os.Getenv("KCLW_KIRO_CASE")
+				if strings.HasSuffix(mode, "stderr") {
+					out = os.Stderr
+				}
+				_, _ = fmt.Fprint(out, "Code: ABCD-EFGH\nOpen this URL: https://example.test/activate")
+				if strings.HasPrefix(mode, "failed") {
+					os.Exit(7)
+				}
 			case "delimited-wait", "delimited-stderr", "newline-wait":
 				out := os.Stdout
 				if os.Getenv("KCLW_KIRO_CASE") == "delimited-stderr" {
@@ -86,6 +115,29 @@ func TestMain(m *testing.M) {
 		}
 	}
 	os.Exit(m.Run())
+}
+
+func exitZeroWithHeldStderr() {
+	_, _ = fmt.Fprint(os.Stderr, "Code: ABCD-EFGH\nOpen this URL: https://example.test/activate")
+	exe, err := os.Executable()
+	if err != nil {
+		os.Exit(1)
+	}
+	cmd := exec.Command(exe, "hold")
+	cmd.Stderr = os.Stderr
+	if err := cmd.Start(); err != nil {
+		os.Exit(1)
+	}
+	path := os.Getenv("KCLW_DESCENDANT_PID")
+	if path == "" {
+		_ = cmd.Process.Kill()
+		os.Exit(1)
+	}
+	if err := os.WriteFile(path, []byte(strconv.Itoa(cmd.Process.Pid)), 0o600); err != nil {
+		_ = cmd.Process.Kill()
+		os.Exit(1)
+	}
+	os.Exit(0)
 }
 
 func helperClient(t *testing.T, mode string, logger *log.Logger) *Client {

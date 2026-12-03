@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"regexp"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/knowlet/kiro-cli-login-watchdog/internal/config"
@@ -99,10 +100,11 @@ func (c *Client) Logout(ctx context.Context) error {
 func (c *Client) Login(ctx context.Context, onDeviceFlow func(DeviceFlow) error) error {
 	loginCtx, cancel := context.WithTimeout(ctx, c.loginTimeout)
 	defer cancel()
+	var processFailed atomic.Bool
 	parser := NewDeviceFlowParser(func(flow DeviceFlow) error {
 		// Output may still drain after cancellation. Never send a newly parsed
 		// prompt once the attempt has already expired or been stopped.
-		if loginCtx.Err() != nil {
+		if processFailed.Load() || loginCtx.Err() != nil {
 			return nil
 		}
 		if onDeviceFlow != nil {
@@ -121,6 +123,11 @@ func (c *Client) Login(ctx context.Context, onDeviceFlow func(DeviceFlow) error)
 	cmd.Stdout, cmd.Stderr = stdout, stderr
 	stopFallback := startDeviceFlowFallback(loginCtx, parser)
 	waitErr := cmd.Run()
+	// Suppress prompts only when the child itself failed. cmd.Run also
+	// returns ErrWaitDelay after a successful exit if a descendant still
+	// holds a pipe; that wait error is returned below and must not drop
+	// the drained prompt.
+	processFailed.Store(cmd.ProcessState != nil && !cmd.ProcessState.Success())
 	// Join the waiter before reading parser errors or returning to the caller.
 	stopFallback()
 	stdout.flush()
