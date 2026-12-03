@@ -36,12 +36,18 @@ type Config struct {
 }
 
 func Load() (Config, error) {
-	stateDir, err := defaultStateDir()
-	if err != nil {
-		return Config{}, fmt.Errorf("resolve state directory: %w", err)
-	}
+	var stateDir string
+	var err error
 	if v := strings.TrimSpace(os.Getenv("KCLW_STATE_DIR")); v != "" {
-		stateDir = expandHome(v)
+		stateDir, err = expandHome(v)
+		if err != nil {
+			return Config{}, fmt.Errorf("KCLW_STATE_DIR: %w", err)
+		}
+	} else {
+		stateDir, err = defaultStateDir()
+		if err != nil {
+			return Config{}, fmt.Errorf("resolve state directory: %w", err)
+		}
 	}
 
 	cfg := Config{
@@ -77,10 +83,16 @@ func Load() (Config, error) {
 		return Config{}, err
 	}
 	if v := strings.TrimSpace(os.Getenv("KCLW_PID_FILE")); v != "" {
-		cfg.PIDFile = expandHome(v)
+		cfg.PIDFile, err = expandHome(v)
+		if err != nil {
+			return Config{}, fmt.Errorf("KCLW_PID_FILE: %w", err)
+		}
 	}
 	if v := strings.TrimSpace(os.Getenv("KCLW_LOG_FILE")); v != "" {
-		cfg.LogFile = expandHome(v)
+		cfg.LogFile, err = expandHome(v)
+		if err != nil {
+			return Config{}, fmt.Errorf("KCLW_LOG_FILE: %w", err)
+		}
 	}
 
 	return cfg, nil
@@ -159,25 +171,48 @@ func defaultStateDir() (string, error) {
 		}
 	}
 	if stateHome := strings.TrimSpace(os.Getenv("XDG_STATE_HOME")); stateHome != "" {
+		if err := unexpandedTilde(stateHome); err != nil {
+			return "", err
+		}
 		return filepath.Join(stateHome, "kiro-cli-login-watchdog"), nil
 	}
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return "", err
 	}
+	if err := unexpandedTilde(home); err != nil {
+		return "", err
+	}
 	return filepath.Join(home, ".local", "state", "kiro-cli-login-watchdog"), nil
 }
 
-func expandHome(path string) string {
+func expandHome(path string) (string, error) {
+	if path != "~" && !strings.HasPrefix(path, "~/") && !strings.HasPrefix(path, `~\`) {
+		if err := unexpandedTilde(path); err != nil {
+			return "", err
+		}
+		return path, nil
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", err
+	}
+	if !filepath.IsAbs(home) {
+		return "", fmt.Errorf("home directory %q is not absolute", home)
+	}
 	if path == "~" {
-		if home, err := os.UserHomeDir(); err == nil {
-			return home
-		}
+		return home, nil
 	}
-	if strings.HasPrefix(path, "~/") || strings.HasPrefix(path, `~\`) {
-		if home, err := os.UserHomeDir(); err == nil {
-			return filepath.Join(home, path[2:])
-		}
+	expanded := filepath.Join(home, path[2:])
+	if !filepath.IsAbs(expanded) {
+		return "", fmt.Errorf("expanded path %q is not absolute", expanded)
 	}
-	return path
+	return expanded, nil
+}
+
+func unexpandedTilde(path string) error {
+	if strings.HasPrefix(path, "~") {
+		return fmt.Errorf("unexpanded tilde path %q", path)
+	}
+	return nil
 }
